@@ -165,7 +165,8 @@
         const RADIUS = 10;
         const STEP_DISTANCE = 0.45;
         const BASE_MOVE_INTERVAL = 150; 
-        const BOOST_MOVE_INTERVAL = 60;  
+        const BOOST_MOVE_INTERVAL = 60;
+		const MIN_FOOD_DISTANCE = 6.0; 
 
         let score = 0;
         let currentMoveInterval = BASE_MOVE_INTERVAL;
@@ -238,6 +239,11 @@ const _desiredUp = new THREE.Vector3();
 const _smokeVec = new THREE.Vector3();
 // New Scratchpad Vectors & Timers
 const _sideDir = new THREE.Vector3();
+const FOOD_PALETTE = [
+    new THREE.Color(0xff00ff), new THREE.Color(0x00ffff),
+    new THREE.Color(0xffff00), new THREE.Color(0xffffff),
+    new THREE.Color(0x00ffaa), new THREE.Color(0xff7700)
+];
 const _surfaceNormal = new THREE.Vector3();
 let emberNextIndex = 0;
 let prevFrameTime = 0;
@@ -698,49 +704,45 @@ for(let i = 0; i < 2; i++) {
             smokeSystem.active[i] = 1;
         }
 
-        function explodeFood(explosionPos, targetPos) {
-            const { maxParticles, positions, colors, baseColors, velocities, lives, maxLives, active } = foodExplosionSystem;
-            let count = 0;
-            for (let i = 0; i < maxParticles && count < 40; i++) {
-                if (active[i] === 0) {
-                    active[i] = 1;
-                    positions[i * 3] = explosionPos.x;
-                    positions[i * 3 + 1] = explosionPos.y;
-                    positions[i * 3 + 2] = explosionPos.z;
+function explodeFood(explosionPos, targetPos) {
+    const { maxParticles, positions, colors, baseColors, velocities, lives, maxLives, active } = foodExplosionSystem;
+    let count = 0;
+    for (let i = 0; i < maxParticles && count < 40; i++) {
+        if (active[i] === 0) {
+            active[i] = 1;
+            positions[i * 3] = explosionPos.x;
+            positions[i * 3 + 1] = explosionPos.y;
+            positions[i * 3 + 2] = explosionPos.z;
 
-                    // FIX: Create a true outward explosion by picking a random direction
-                    const burstDir = new THREE.Vector3(
-                        (Math.random() - 0.5) * 2,
-                        (Math.random() - 0.5) * 2,
-                        (Math.random() - 0.5) * 2
-                    ).normalize();
+            // Create a true outward explosion by picking a random direction
+            const burstDir = new THREE.Vector3(
+                (Math.random() - 0.5) * 2,
+                (Math.random() - 0.5) * 2,
+                (Math.random() - 0.5) * 2
+            ).normalize();
 
-                    // Initial burst speed
-                    const speed = 0.2 + Math.random() * 0.2;
-                    velocities[i * 3] = burstDir.x * speed;
-                    velocities[i * 3 + 1] = burstDir.y * speed;
-                    velocities[i * 3 + 2] = burstDir.z * speed;
+            // Initial burst speed
+            const speed = 0.2 + Math.random() * 0.2;
+            velocities[i * 3] = burstDir.x * speed;
+            velocities[i * 3 + 1] = burstDir.y * speed;
+            velocities[i * 3 + 2] = burstDir.z * speed;
 
-                    const palette = [
-                        new THREE.Color(0xff00ff), new THREE.Color(0x00ffff),
-                        new THREE.Color(0xffff00), new THREE.Color(0xffffff),
-                        new THREE.Color(0x00ffaa), new THREE.Color(0xff7700)
-                    ];
-                    const col = palette[Math.floor(Math.random() * palette.length)];
+            // REUSE the pre-allocated palette instead of creating new colors here
+            const col = FOOD_PALETTE[Math.floor(Math.random() * FOOD_PALETTE.length)];
 
-                    colors[i * 3] = col.r;
-                    colors[i * 3 + 1] = col.g;
-                    colors[i * 3 + 2] = col.b;
-                    baseColors[i * 3] = col.r;
-                    baseColors[i * 3 + 1] = col.g;
-                    baseColors[i * 3 + 2] = col.b;
+            colors[i * 3] = col.r;
+            colors[i * 3 + 1] = col.g;
+            colors[i * 3 + 2] = col.b;
+            baseColors[i * 3] = col.r;
+            baseColors[i * 3 + 1] = col.g;
+            baseColors[i * 3 + 2] = col.b;
 
-                    lives[i] = 0;
-                    maxLives[i] = 0.6 + Math.random() * 0.6;
-                    count++;
-                }
-            }
+            lives[i] = 0;
+            maxLives[i] = 0.6 + Math.random() * 0.6;
+            count++;
         }
+    }
+}
 		
         function updateSmoke(time = 0) {
             if (smokeSystem.sprites.length === 0) return;
@@ -927,15 +929,46 @@ glowTexture.colorSpace = THREE.SRGBColorSpace;            const scale = 0.4;
 function spawnFood(index) {
     let validSpawn = false, attempts = 0;
     let newFoodPos = new THREE.Vector3();
+
     while (!validSpawn && attempts < 100) {
         attempts++;
         newFoodPos.copy(randomPointOnSphere(RADIUS));
 
         let collision = false;
-        for (let obs of obstacles) if (newFoodPos.distanceTo(obs.position) < obs.userData.hitRadius * 1.5) collision = true;
-        for (let pos of snakePositions) if (newFoodPos.distanceTo(pos) < 1.5) collision = true;
+
+        // 1. Check for obstacle collision
+        for (let obs of obstacles) {
+            if (newFoodPos.distanceTo(obs.position) < obs.userData.hitRadius * 1.5) {
+                collision = true;
+                break;
+            }
+        }
+
+        // 2. Check for snake collision
+        if (!collision) {
+            for (let pos of snakePositions) {
+                if (newFoodPos.distanceTo(pos) < 1.5) {
+                    collision = true;
+                    break;
+                }
+            }
+        }
+
+        // 3. NEW: Check for food collision (ensure it's not too close to other food)
+        if (!collision) {
+            for (let f of foods) {
+                // We check if the new position is too close to any existing food item
+                if (newFoodPos.distanceTo(f.position) < MIN_FOOD_DISTANCE) {
+                    collision = true;
+                    break;
+                }
+            }
+        }
+
         if (!collision) validSpawn = true;
     }
+
+    // Apply the position
     foods[index].position.copy(newFoodPos);
     foods[index].mesh.position.copy(newFoodPos);
 }
