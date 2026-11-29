@@ -6,7 +6,7 @@
 	<title>KEVIN: A Spherical Odyssey</title>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@700&display=swap');
-        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; touch-action: none; user-select: none; overscroll-behavior: none; }
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; touch-action: pan-y; user-select: none; overscroll-behavior: none; }
         #ui { position: absolute; top: 20px; width: 100%; text-align: center; color: #00ffaa; pointer-events: none; text-shadow: 0 0 15px #00ffaa; font-family: 'Orbitron', sans-serif; font-size: 1.2em; }
         #game-over { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; text-align: center; display: none; background: rgba(0,0,0,0.9); padding: 40px; border: 2px solid #ff4444; border-radius: 15px; z-index: 10; }
         button { background: #00ffaa; border: none; padding: 10px 20px; font-weight: bold; cursor: pointer; margin-top: 20px; }
@@ -1212,23 +1212,29 @@ window.addEventListener('touchstart', (e) => {
   // 1. If they tapped a button, let the button handle it normally
   if (e.target.tagName === 'BUTTON') return;
 
-  // 2. If the game hasn't started or is over, STOP here. 
-  // This allows the browser to scroll the start screen normally.
+  // 2. If the game hasn't started or is over, EXIT the function immediately.
+  // This allows the browser to perform its default action (scrolling).
   if (!gameStarted || isGameOver) return;
 
   // 3. If we reached this point, the game IS running. 
-  // Now we prevent the default behavior (scrolling) so the game stays steady.
+  // We prevent the default behavior (scrolling) so the player doesn't accidentally move the page while playing.
   if (e.cancelable) e.preventDefault();
 
   // 4. Handle pausing/unpausing
-  if (isPaused) { isPaused = false; pauseUI.style.display = 'none'; return; }
+  if (isPaused) { 
+    isPaused = false; 
+    pauseUI.style.display = 'none'; 
+    return; 
+  }
 
   // 5. Handle game controls (Turning and Boosting)
   for (const t of e.changedTouches) {
     const x = t.clientX / window.innerWidth;
-    if (x < 0.33) inputQueue.push('LEFT');
-    else if (x > 0.66) inputQueue.push('RIGHT');
-    else if (boostTouchId === null) {
+    if (x < 0.33) {
+      inputQueue.push('LEFT');
+    } else if (x > 0.66) {
+      inputQueue.push('RIGHT');
+    } else if (boostTouchId === null) {
       boostTouchId = t.identifier;
       currentMoveInterval = BOOST_MOVE_INTERVAL;
     }
