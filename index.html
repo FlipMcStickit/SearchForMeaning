@@ -21,13 +21,13 @@
         }
         .touch-guide {
             position: absolute;
-            bottom: -15%; /* Pulls the center of the circle down so only a quarter shows */
-            width: 40vw;  /* Size relative to screen width */
-            height: 40vw;
-            background: radial-gradient(circle, rgba(0, 255, 170, 0.15) 0%, rgba(0, 255, 170, 0) 70%);
+            bottom: -20%; 
+            width: 70vh;  /* Increased size and switched to vh to match the logic */
+            height: 70vh;
+            background: radial-gradient(circle, rgba(0, 255, 170, 0.3) 0%, rgba(0, 255, 170, 0) 70%); /* Increased brightness */
             border-radius: 50%;
-            pointer-events: none; /* IMPORTANT: This lets touches pass through to the game */
-            display: none; /* Hidden by default until game starts */
+            pointer-events: none; 
+            display: none; 
             z-index: 5;
         }
         #guide-left { left: -10%; }
@@ -1323,7 +1323,7 @@ window.addEventListener('touchstart', (e) => {
   const height = window.innerHeight;
   // This defines how large the "turn" area is. 
   // 0.25 means the radius is 25% of the screen's shortest side.
-  const cornerRadius = Math.min(width, height) * 0.25;
+  const cornerRadius = Math.min(width, height) * 0.50;
 
   for (const t of e.changedTouches) {
     const tx = t.clientX;
