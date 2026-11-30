@@ -35,14 +35,21 @@
             font-size: clamp(0.8rem, 4vh, 1.6rem); 
         }
         .touch-guide {
-            position: fixed; /* Changed from absolute to fixed to lock it to the screen */
+            position: fixed;
             bottom: 0;
-            width: 30%;  /* Using % makes it stay consistent in both landscape and portrait */
+            width: 30%;
             height: 30%; 
             background: linear-gradient(to top right, rgba(0, 150, 255, 0.2), transparent);
             pointer-events: none; 
             display: none; 
             z-index: 5;
+        }
+
+        /* This hides the guides on desktop/laptops using a mouse */
+        @media (pointer: fine) {
+            .touch-guide {
+                display: none !important;
+            }
         }
         #guide-left { 
             left: 0; 
@@ -1054,36 +1061,30 @@ function spawnFood(index) {
 
             for (let i = 1; i < visualSnakePositions.length; i++) {
                 if (Math.random() < 0.5) { 
-                    let s = -1;
-                    for (let attempt = 0; attempt < maxParticles; attempt++) {
-                        if (active[attempt] === 0) {
-                            s = attempt;
-                            break;
-                        }
-                    }
+                    // Use the ring buffer: pick the next index and wrap around if we hit the end
+                    let s = emberNextIndex;
+                    emberNextIndex = (emberNextIndex + 1) % maxParticles;
 
-                    if (s !== -1) {
-                        active[s] = 1;
-                        const pos = visualSnakePositions[i];
-                        _surfaceNormal.copy(pos).normalize();
-                        _sideDir.crossVectors(moveDir, _surfaceNormal).normalize();
-                        const sideSpread = (Math.random() - 0.5) * 1.2;
+                    active[s] = 1;
+                    const pos = visualSnakePositions[i];
+                    _surfaceNormal.copy(pos).normalize();
+                    _sideDir.crossVectors(moveDir, _surfaceNormal).normalize();
+                    const sideSpread = (Math.random() - 0.5) * 1.2;
 
-                        startPositions[s * 3] = pos.x;
-                        startPositions[s * 3 + 1] = pos.y;
-                        startPositions[s * 3 + 2] = pos.z;
+                    startPositions[s * 3] = pos.x;
+                    startPositions[s * 3 + 1] = pos.y;
+                    startPositions[s * 3 + 2] = pos.z;
 
-                        velocities[s * 3] = (moveDir.x * -0.3) + (_sideDir.x * sideSpread);
-                        velocities[s * 3 + 1] = (moveDir.y * -0.3) + (_sideDir.y * sideSpread);
-                        velocities[s * 3 + 2] = (moveDir.z * -0.3) + (_sideDir.z * sideSpread);
+                    velocities[s * 3] = (moveDir.x * -0.3) + (_sideDir.x * sideSpread);
+                    velocities[s * 3 + 1] = (moveDir.y * -0.3) + (_sideDir.y * sideSpread);
+                    velocities[s * 3 + 2] = (moveDir.z * -0.3) + (_sideDir.z * sideSpread);
 
-                        startTimes[s] = timeSec;
-						maxLives[s] = 0.4 + Math.random() * 0.6
-                        const isOrange = Math.random() > 0.5;
-                        baseColors[s * 3] = isOrange ? 1.0 : 0.0;
-                        baseColors[s * 3 + 1] = isOrange ? 0.6 : 0.8;
-                        baseColors[s * 3 + 2] = isOrange ? 0.0 : 1.0;
-                    }
+                    startTimes[s] = timeSec;
+                    maxLives[s] = 0.4 + Math.random() * 0.6;
+                    const isOrange = Math.random() > 0.5;
+                    baseColors[s * 3] = isOrange ? 1.0 : 0.0;
+                    baseColors[s * 3 + 1] = isOrange ? 0.6 : 0.8;
+                    baseColors[s * 3 + 2] = isOrange ? 0.0 : 1.0;
                 }
             }
 
@@ -1334,8 +1335,6 @@ function spawnFood(index) {
                     // The Void "eats" the food
                     explodeFood(foods[i].position, voidEntity.position);
                     spawnFood(i);
-                    score = Math.max(0, score - 1); // Penalty for losing food
-                    document.getElementById('score').innerText = score;
                 }
             }
         }
@@ -1391,6 +1390,7 @@ function spawnFood(index) {
             obstacles = [];
 
             emberSystem.active.fill(0);
+            emberNextIndex = 0; // Reset the ring buffer pointer
             foodExplosionSystem.active.fill(0);
             foodExplosionSystem.baseColors.fill(0);
 
