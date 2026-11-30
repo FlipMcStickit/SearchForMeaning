@@ -21,17 +21,23 @@
         }
         .touch-guide {
             position: absolute;
-            bottom: -20%; 
-            width: 70vh;  /* Increased size and switched to vh to match the logic */
+            bottom: 0; /* We will use transform to pin the center to the bottom */
+            width: 70vh;  
             height: 70vh;
-            background: radial-gradient(circle, rgba(0, 150, 255, 0.8) 0%, rgba(0, 150, 255, 0) 70%); /* Increased brightness */
+            background: radial-gradient(circle, rgba(0, 150, 255, 0.3) 0%, rgba(0, 150, 255, 0) 70%);
             border-radius: 50%;
             pointer-events: none; 
             display: none; 
             z-index: 5;
         }
-        #guide-left { left: -10%; }
-        #guide-right { right: -10%; }		
+        #guide-left { 
+            left: 0; 
+            transform: translate(-50%, 50%); /* Moves center to the bottom-left corner */
+        }
+        #guide-right { 
+            right: 0; 
+            transform: translate(50%, 50%); /* Moves center to the bottom-right corner */
+        }		
 
         /* When the phone is held sideways (short height), shrink the score further */
         @media (max-height: 500px) {
