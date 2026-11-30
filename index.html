@@ -2,11 +2,26 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-	<title>KEVIN: A Spherical Odyssey</title>
+	<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">	<title>KEVIN: A Spherical Odyssey</title>
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@700&display=swap');
-        body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; touch-action: pan-y; user-select: none; overscroll-behavior: none; }
+        /* This forces the browser to treat the page as a fixed size that never collapses */
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100vw !important;
+            height: 100vh !important;
+            overflow: hidden;
+            position: fixed;
+        }
+
+        body {
+            background: #000;
+            font-family: 'Segoe UI', sans-serif;
+            touch-action: pan-y;
+            user-select: none;
+            overscroll-behavior: none;
+        }
         #ui { 
             position: absolute; 
             top: 20px; 
@@ -20,23 +35,25 @@
             font-size: clamp(0.8rem, 4vh, 1.6rem); 
         }
         .touch-guide {
-            position: absolute;
-            bottom: 0; /* We will use transform to pin the center to the bottom */
-            width: 70vh;  
-            height: 70vh;
-            background: radial-gradient(circle, rgba(0, 150, 255, 0.3) 0%, rgba(0, 150, 255, 0) 70%);
-            border-radius: 50%;
+            position: fixed; /* Changed from absolute to fixed to lock it to the screen */
+            bottom: 0;
+            width: 30%;  /* Using % makes it stay consistent in both landscape and portrait */
+            height: 30%; 
+            background: linear-gradient(to top right, rgba(0, 150, 255, 0.2), transparent);
             pointer-events: none; 
             display: none; 
             z-index: 5;
         }
         #guide-left { 
             left: 0; 
-            transform: translate(-50%, 50%); /* Moves center to the bottom-left corner */
+            bottom: 0;
+            transform: none !important; /* The !important ensures old math is completely ignored */
         }
         #guide-right { 
             right: 0; 
-            transform: translate(50%, 50%); /* Moves center to the bottom-right corner */
+            bottom: 0;
+            transform: none !important; /* The !important ensures old math is completely ignored */
+            background: linear-gradient(to top left, rgba(0, 150, 255, 0.2), transparent);
         }		
 
         /* When the phone is held sideways (short height), shrink the score further */
@@ -1327,26 +1344,27 @@ window.addEventListener('touchstart', (e) => {
 
   const width = window.innerWidth;
   const height = window.innerHeight;
-  // This defines how large the "turn" area is. 
-  // 0.25 means the radius is 25% of the screen's shortest side.
-  const cornerRadius = Math.min(width, height) * 0.35;
+
+  // We define the "Turn Zones" as the bottom 30% of the screen
+  // This is much more reliable than calculating circular distances
+  const zoneSize = 0.3; 
 
   for (const t of e.changedTouches) {
     const tx = t.clientX;
     const ty = t.clientY;
 
-    // Calculate distance from touch to Bottom-Left corner (0, height)
-    const distToLeft = Math.sqrt(Math.pow(tx - 0, 2) + Math.pow(ty - height, 2));
+    // Check if touch is in the bottom-left area
+    const isLeftCorner = (tx < width * zoneSize) && (ty > height * (1 - zoneSize));
 
-    // Calculate distance from touch to Bottom-Right corner (width, height)
-    const distToRight = Math.sqrt(Math.pow(tx - width, 2) + Math.pow(ty - height, 2));
+    // Check if touch is in the bottom-right area
+    const isRightCorner = (tx > width * (1 - zoneSize)) && (ty > height * (1 - zoneSize));
 
-    if (distToLeft < cornerRadius) {
+    if (isLeftCorner) {
       inputQueue.push('LEFT');
-    } else if (distToRight < cornerRadius) {
+    } else if (isRightCorner) {
       inputQueue.push('RIGHT');
     } else if (boostTouchId === null) {
-      // If not in a corner, it's a boost!
+      // If it's not in the left or right corner zones, it's a boost!
       boostTouchId = t.identifier;
       currentMoveInterval = BOOST_MOVE_INTERVAL;
     }
@@ -1594,19 +1612,35 @@ function animate(currentTime) {
 }
 
         function handleLayoutChange() {
-            // 1. Update the 3D World
-            camera.aspect = window.innerWidth / window.innerHeight;
-            camera.updateProjectionMatrix();
-            renderer.setSize(window.innerWidth, window.innerHeight);
-            composer.setSize(window.innerWidth, window.innerHeight);
-            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            // We use a timeout to wait for the rotation to finish
+            setTimeout(() => {
+                const w = window.innerWidth;
+                const h = window.innerHeight;
 
-            // 2. Fix the "Stuck UI" bug: 
-            // Reset the scroll position of the start screen so it's not stuck halfway down
-            const startScreen = document.getElementById('start-screen');
-            if (startScreen) {
-                startScreen.scrollTop = 0;
-            }
+                // 1. Update the 3D World
+                camera.aspect = w / h;
+                camera.updateProjectionMatrix();
+                renderer.setSize(w, h);
+                composer.setSize(w, h);
+                renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+                // 2. Force the body to stay glued to the new dimensions
+                document.body.style.width = w + 'px';
+                document.body.style.height = h + 'px';
+
+                // 3. Fix the Start Screen scroll if it exists
+                const startScreen = document.getElementById('start-screen');
+                if (startScreen) {
+                    startScreen.scrollTop = 0;
+                }
+
+                // 4. NEW: AUTO-PAUSE LOGIC
+                // If the game is running, not over, and not already paused...
+                if (gameStarted && !isGameOver && !isPaused) {
+                    isPaused = true;
+                    pauseUI.style.display = 'block';
+                }
+            }, 150);
         }
 
         // Listen for standard window resizing
