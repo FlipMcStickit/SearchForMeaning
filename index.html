@@ -24,7 +24,7 @@
             bottom: -20%; 
             width: 70vh;  /* Increased size and switched to vh to match the logic */
             height: 70vh;
-            background: radial-gradient(circle, rgba(0, 255, 170, 0.3) 0%, rgba(0, 255, 170, 0) 70%); /* Increased brightness */
+            background: radial-gradient(circle, rgba(0, 150, 255, 0.8) 0%, rgba(0, 150, 255, 0) 70%); /* Increased brightness */
             border-radius: 50%;
             pointer-events: none; 
             display: none; 
@@ -1323,7 +1323,7 @@ window.addEventListener('touchstart', (e) => {
   const height = window.innerHeight;
   // This defines how large the "turn" area is. 
   // 0.25 means the radius is 25% of the screen's shortest side.
-  const cornerRadius = Math.min(width, height) * 0.50;
+  const cornerRadius = Math.min(width, height) * 0.35;
 
   for (const t of e.changedTouches) {
     const tx = t.clientX;
@@ -1622,9 +1622,12 @@ function animate(currentTime) {
             requestAnimationFrame(animate);
         };
 		
-		        window.restartGame = function() {
-            initGame();
-        };
+window.restartGame = function() {
+    document.getElementById('guide-left').style.display = 'block';
+    document.getElementById('guide-right').style.display = 'block';
+
+    initGame();
+};
 		
         window.addEventListener('blur', () => {
             currentMoveInterval = BASE_MOVE_INTERVAL;
