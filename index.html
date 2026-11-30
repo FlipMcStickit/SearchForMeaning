@@ -17,8 +17,16 @@
             pointer-events: none; 
             text-shadow: 0 0 15px #00ffaa; 
             font-family: 'Orbitron', sans-serif; 
-            /* Changed 5vw to 8vh so font size scales with height, not width */
-            font-size: clamp(1rem, 8vh, 2.5rem); 
+            /* Scaled down from 8vh to 5vh to be more conservative */
+            font-size: clamp(1rem, 5vh, 2rem); 
+        }
+
+        /* When the phone is held sideways (short height), shrink the score further */
+        @media (max-height: 500px) {
+            #ui { 
+                font-size: 1.2rem; 
+                top: 1vh; 
+            }
         }
         #game-over { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; text-align: center; display: none; background: rgba(0,0,0,0.9); padding: 40px; border: 2px solid #ff4444; border-radius: 15px; z-index: 10; }
         button { background: #00ffaa; border: none; padding: 10px 20px; font-weight: bold; cursor: pointer; margin-top: 20px; }
@@ -1490,9 +1498,9 @@ function animate(currentTime) {
                 // We use a slightly larger distance in landscape (26) 
                 // to make sure the sphere doesn't feel "cramped" in the short vertical view.
                 const aspect = camera.aspect;
-                // Reduced the gap: 21 in landscape, 18 in portrait. 
-                // This keeps the sphere looking large and cinematic in both modes.
-                const dynamicDist = aspect > 1 ? 21 : 18;
+                // In landscape (aspect > 1), we move the camera CLOSER (15) 
+                // so the sphere fills the screen more effectively.
+                const dynamicDist = aspect > 1 ? 15 : 18;
                 _v1.copy(visualHeadPos).normalize().multiplyScalar(dynamicDist);
 
                 const cameraLerpAlpha = 1 - Math.exp(-3 * deltaTime);
