@@ -232,6 +232,16 @@
         let isPaused = false;
         let gameStarted = false;
 
+        // The Void (Antagonist)
+        let voidEntity = {
+            mesh: null,
+            position: new THREE.Vector3(),
+            targetPos: new THREE.Vector3(),
+            hitRadius: 1.2,
+            speed: 0.01,
+            wanderTimer: 0
+        };
+
         class SpatialHash {
             constructor(cellSize) {
                 this.cellSize = cellSize;
@@ -1191,6 +1201,144 @@ function spawnFood(index) {
                 }
             }
         }
+		
+        function createVoid() {
+            const voidGeo = new THREE.SphereGeometry(1.0, 64, 64);
+            const voidMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uTime: { value: 0 }
+                },
+                vertexShader: `
+                    varying vec3 vNormal;
+                    varying vec3 vPosition;
+                    uniform float uTime;
+
+                    // A function to create jagged, irregular spikes
+                    float hash(float n) { return fract(sin(n) * 43758.5453123); }
+
+                    void main() {
+                        vNormal = normalize(normalMatrix * normal);
+                        vPosition = position;
+
+                        // High-frequency jitter (the "ferromagnetic" vibration)
+                        float jitter = sin(position.x * 50.0 + uTime * 60.0) * 
+                                       cos(position.y * 50.0 + uTime * 60.0) * 
+                                       sin(position.z * 50.0 + uTime * 60.0);
+
+                        // Add "Lightning Spikes" - physical protrusions that flicker
+                        float spike = pow(abs(sin(position.x * 20.0 + uTime * 10.0) * cos(position.y * 20.0)), 10.0);
+                        float displacement = (jitter * 0.15) + (spike * 0.4); 
+
+                        vec3 newPos = position + normal * displacement;
+                        gl_Position = projectionMatrix * modelViewMatrix * vec4(newPos, 1.0);
+                    }
+                `,
+                fragmentShader: `
+                    varying vec3 vNormal;
+                    varying vec3 vPosition;
+                    uniform float uTime;
+
+                    // Helper function for noise-like lightning patterns
+                    float lightningNoise(vec3 p) {
+                        float n = sin(p.x * 10.0 + uTime * 5.0) * 
+                                  sin(p.y * 10.0 + uTime * 7.0) * 
+                                  sin(p.z * 10.0 + uTime * 9.0);
+                        return abs(n);
+                    }
+
+                    void main() {
+                        // 1. Base Void Color (Deep dark purple/black)
+                        vec3 baseColor = vec3(0.02, 0.0, 0.05);
+
+                        // 2. Create Lightning Streaks
+                        // We use high-frequency sine waves and 'pow' to make them very thin
+                        float n = lightningNoise(vPosition * 2.0);
+
+                        // The 'pow' function is the secret: it turns soft waves into sharp lines
+                        float lightning = pow(n, 15.0); 
+
+                        // Add a flickering effect to the lightning intensity
+                        lightning *= (0.5 + 0.5 * sin(uTime * 20.0));
+
+                        // 3. Lightning Color (Electric Cyan/White)
+                        vec3 lightningColor = vec3(0.4, 0.9, 1.0); 
+
+                        // 4. Combine
+                        // Mix the base color with the lightning color based on the lightning intensity
+                        vec3 finalColor = mix(baseColor, lightningColor, lightning);
+
+                        // Add a little bit of glow based on the normal (making it look 3D)
+                        float rim = 1.0 - max(dot(vNormal, vec3(0, 0, 1.0)), 0.0);
+                        finalColor += lightningColor * pow(rim, 3.0) * lightning;
+
+                        gl_FragColor = vec4(finalColor, 1.0);
+                    }
+                `,
+                transparent: true
+            });
+
+            const mesh = new THREE.Mesh(voidGeo, voidMat);
+            mesh.scale.setScalar(1.5); 
+            scene.add(mesh);
+            return mesh;
+        }
+
+        function updateVoid(currentTime) {
+            if (!voidEntity.mesh) return;
+            const timeSec = currentTime * 0.001;
+            voidEntity.mesh.material.uniforms.uTime.value = timeSec;
+
+            // 1. Find the closest food item
+            let closestFood = null;
+            let minDist = Infinity;
+
+            for (let f of foods) {
+                let d = voidEntity.position.distanceTo(f.position);
+                if (d < minDist) {
+                    minDist = d;
+                    closestFood = f;
+                }
+            }
+
+            // 2. Behavior Logic: Seek or Wander?
+            const DETECTION_RADIUS = 12.0; // How close food must be to "trigger" the hunt
+            const AGGRESSIVE_SPEED_MULT = 2.5; // How much faster it moves when hunting
+
+            let currentSpeed = voidEntity.speed;
+
+            if (closestFood && minDist < DETECTION_RADIUS) {
+                // --- SEEK MODE (Aggressive) ---
+                voidEntity.targetPos.copy(closestFood.position);
+                currentSpeed *= AGGRESSIVE_SPEED_MULT; 
+            } else {
+                // --- WANDER MODE (Calm) ---
+                voidEntity.wanderTimer -= deltaTime;
+                if (voidEntity.wanderTimer <= 0) {
+                    voidEntity.targetPos.copy(randomPointOnSphere(RADIUS));
+                    voidEntity.wanderTimer = 5 + Math.random() * 5; 
+                }
+            }
+
+            // 3. Movement Execution
+            const dir = new THREE.Vector3().subVectors(voidEntity.targetPos, voidEntity.position).normalize();
+            voidEntity.position.addScaledVector(dir, currentSpeed);
+
+            // Keep it locked to the sphere surface
+            voidEntity.position.normalize().multiplyScalar(RADIUS);
+            voidEntity.mesh.position.copy(voidEntity.position);
+            voidEntity.mesh.lookAt(voidEntity.position.clone().multiplyScalar(2));
+
+            // 4. Food Consumption Logic
+            for (let i = 0; i < foods.length; i++) {
+                if (voidEntity.position.distanceTo(foods[i].position) < 1.5) {
+                    // The Void "eats" the food
+                    explodeFood(foods[i].position, voidEntity.position);
+                    spawnFood(i);
+                    score = Math.max(0, score - 1); // Penalty for losing food
+                    document.getElementById('score').innerText = score;
+                }
+            }
+        }
 
 
 		
@@ -1270,6 +1418,11 @@ function spawnFood(index) {
 
             for(let i=0; i<30; i++) spawnObstacle();
             foods.forEach(f => scene.remove(f.mesh));
+            // Clean up and respawn the Void
+            if (voidEntity.mesh) scene.remove(voidEntity.mesh);
+            voidEntity.mesh = createVoid();
+            voidEntity.position.copy(randomPointOnSphere(RADIUS));
+            voidEntity.targetPos.copy(randomPointOnSphere(RADIUS));			
             foods = [];
             for(let i=0; i<2; i++) {
                 const canvasF = document.createElement('canvas');
@@ -1430,6 +1583,11 @@ document.addEventListener('visibilitychange', () => {
                 }
             }
 
+            // Check collision with The Void
+            if (newPos.distanceTo(voidEntity.position) < voidEntity.hitRadius) {
+                collision = true;
+            }
+
             if (collision) { endGame(); return; }
 
             if (eatenIndex !== -1) {
@@ -1472,6 +1630,7 @@ function animate(currentTime) {
             updateFoodExplosions(currentTime);
             updateSmoke(currentTime);
             updateVortex(currentTime);
+			updateVoid(currentTime);
 
             if (currentTime - lastStepTime >= currentMoveInterval) { 
                 performMovementStep(); 
