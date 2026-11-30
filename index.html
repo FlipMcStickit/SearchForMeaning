@@ -19,6 +19,19 @@
             /* Reduced size by ~20% (1.0 -> 0.8, 5 -> 4, 2.0 -> 1.6) */
             font-size: clamp(0.8rem, 4vh, 1.6rem); 
         }
+        .touch-guide {
+            position: absolute;
+            bottom: -15%; /* Pulls the center of the circle down so only a quarter shows */
+            width: 40vw;  /* Size relative to screen width */
+            height: 40vw;
+            background: radial-gradient(circle, rgba(0, 255, 170, 0.15) 0%, rgba(0, 255, 170, 0) 70%);
+            border-radius: 50%;
+            pointer-events: none; /* IMPORTANT: This lets touches pass through to the game */
+            display: none; /* Hidden by default until game starts */
+            z-index: 5;
+        }
+        #guide-left { left: -10%; }
+        #guide-right { right: -10%; }		
 
         /* When the phone is held sideways (short height), shrink the score further */
         @media (max-height: 500px) {
@@ -135,6 +148,8 @@
 </head>
 <body>
     <div id="ui"><h1 id="score">0</h1></div>
+    <div id="guide-left" class="touch-guide"></div>
+    <div id="guide-right" class="touch-guide"></div>
     <div id="pause-ui">PAUSED</div>
 
     <div id="start-screen">
@@ -150,8 +165,8 @@
                 <div class="phone-mockup"></div>
                 <div class="touch-desc">
                     <b>TOUCH:</b><br>
-                    Tap sides to turn<br>
-                    Tap & hold center to boost
+                    Tap bottom corners to turn<br>
+                    Tap anywhere else to boost
                 </div>
             </div>
         </div>
@@ -1304,13 +1319,28 @@ window.addEventListener('touchstart', (e) => {
     return; 
   }
 
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  // This defines how large the "turn" area is. 
+  // 0.25 means the radius is 25% of the screen's shortest side.
+  const cornerRadius = Math.min(width, height) * 0.25;
+
   for (const t of e.changedTouches) {
-    const x = t.clientX / window.innerWidth;
-    if (x < 0.33) {
+    const tx = t.clientX;
+    const ty = t.clientY;
+
+    // Calculate distance from touch to Bottom-Left corner (0, height)
+    const distToLeft = Math.sqrt(Math.pow(tx - 0, 2) + Math.pow(ty - height, 2));
+
+    // Calculate distance from touch to Bottom-Right corner (width, height)
+    const distToRight = Math.sqrt(Math.pow(tx - width, 2) + Math.pow(ty - height, 2));
+
+    if (distToLeft < cornerRadius) {
       inputQueue.push('LEFT');
-    } else if (x > 0.66) {
+    } else if (distToRight < cornerRadius) {
       inputQueue.push('RIGHT');
     } else if (boostTouchId === null) {
+      // If not in a corner, it's a boost!
       boostTouchId = t.identifier;
       currentMoveInterval = BOOST_MOVE_INTERVAL;
     }
@@ -1396,7 +1426,10 @@ document.addEventListener('visibilitychange', () => {
         }
 
         function endGame() {
-            isGameOver = true; document.getElementById('game-over').style.display = 'block';
+            isGameOver = true; 
+			document.getElementById('game-over').style.display = 'block';
+			document.getElementById('guide-left').style.display = 'none';
+            document.getElementById('guide-right').style.display = 'none';
             document.getElementById('final-score').innerText = `Knowledge Gained: ${score}`;
         }
 
@@ -1582,7 +1615,9 @@ function animate(currentTime) {
 
         window.startGame = function() {
             document.getElementById('start-screen').style.display = 'none';
-            gameStarted = true;
+            document.getElementById('guide-left').style.display = 'block';
+            document.getElementById('guide-right').style.display = 'block';
+			gameStarted = true;
             initGame();
             requestAnimationFrame(animate);
         };
