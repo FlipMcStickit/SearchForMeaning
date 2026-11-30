@@ -1486,14 +1486,14 @@ function animate(currentTime) {
                 const headLerpAlpha = 1 - Math.exp(-1.5 * deltaTime);
                 visualHeadPos.lerp(snakeHead.position, headLerpAlpha);
 
-                // This calculates a new distance based on the aspect ratio.
-                // If the phone is landscape (aspect > 1), it brings the camera closer.
-                // If the phone is portrait, it keeps the distance at 20.
+                // FIXED: We no longer divide by the aspect ratio.
+                // We use a slightly larger distance in landscape (26) 
+                // to make sure the sphere doesn't feel "cramped" in the short vertical view.
                 const aspect = camera.aspect;
-                const dynamicDist = aspect > 1 ? 20 * (1 / aspect) : 20;
+                const dynamicDist = aspect > 1 ? 26 : 20;
                 _v1.copy(visualHeadPos).normalize().multiplyScalar(dynamicDist);
 
-                const cameraLerpAlpha = 1 - Math.exp(-3 * deltaTime); 
+                const cameraLerpAlpha = 1 - Math.exp(-3 * deltaTime);
                 camera.position.lerp(_v1, cameraLerpAlpha);
 
                 _headNormal.copy(visualHeadPos).normalize();
