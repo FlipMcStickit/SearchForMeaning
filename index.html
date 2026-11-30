@@ -1554,12 +1554,30 @@ function animate(currentTime) {
     composer.render();
 }
 
-        window.addEventListener('resize', () => {
+        function handleLayoutChange() {
+            // 1. Update the 3D World
             camera.aspect = window.innerWidth / window.innerHeight;
             camera.updateProjectionMatrix();
             renderer.setSize(window.innerWidth, window.innerHeight);
             composer.setSize(window.innerWidth, window.innerHeight);
             renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+            // 2. Fix the "Stuck UI" bug: 
+            // Reset the scroll position of the start screen so it's not stuck halfway down
+            const startScreen = document.getElementById('start-screen');
+            if (startScreen) {
+                startScreen.scrollTop = 0;
+            }
+        }
+
+        // Listen for standard window resizing
+        window.addEventListener('resize', handleLayoutChange);
+
+        // Listen specifically for phone rotation
+        window.addEventListener('orientationchange', () => {
+            // We add a tiny delay (100ms) to allow the mobile browser 
+            // to finish its rotation animation before we recalculate the layout.
+            setTimeout(handleLayoutChange, 100);
         });
 
         window.startGame = function() {
