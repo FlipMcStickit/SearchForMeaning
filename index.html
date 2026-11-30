@@ -7,7 +7,19 @@
     <style>
         @import url('https://fonts.googleapis.com/css2?family=Orbitron:wght@700&display=swap');
         body { margin: 0; overflow: hidden; background: #000; font-family: 'Segoe UI', sans-serif; touch-action: pan-y; user-select: none; overscroll-behavior: none; }
-        #ui { position: absolute; top: 20px; width: 100%; text-align: center; color: #00ffaa; pointer-events: none; text-shadow: 0 0 15px #00ffaa; font-family: 'Orbitron', sans-serif; font-size: 1.2em; }
+        #ui { 
+            position: absolute; 
+            top: 2vh; /* Moved higher up to clear the sphere */
+            left: 0; 
+            width: 100%; 
+            text-align: center; 
+            color: #00ffaa; 
+            pointer-events: none; 
+            text-shadow: 0 0 15px #00ffaa; 
+            font-family: 'Orbitron', sans-serif; 
+            /* This now has a much smaller maximum (2rem) and a gentler growth rate (5vw) */
+            font-size: clamp(1rem, 5vw, 2rem); 
+        }
         #game-over { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; text-align: center; display: none; background: rgba(0,0,0,0.9); padding: 40px; border: 2px solid #ff4444; border-radius: 15px; z-index: 10; }
         button { background: #00ffaa; border: none; padding: 10px 20px; font-weight: bold; cursor: pointer; margin-top: 20px; }
         #pause-ui { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; font-size: 3em; display: none; pointer-events: none; }
@@ -1474,7 +1486,12 @@ function animate(currentTime) {
                 const headLerpAlpha = 1 - Math.exp(-1.5 * deltaTime);
                 visualHeadPos.lerp(snakeHead.position, headLerpAlpha);
 
-                _v1.copy(visualHeadPos).normalize().multiplyScalar(20);
+                // This calculates a new distance based on the aspect ratio.
+                // If the phone is landscape (aspect > 1), it brings the camera closer.
+                // If the phone is portrait, it keeps the distance at 20.
+                const aspect = camera.aspect;
+                const dynamicDist = aspect > 1 ? 20 * (1 / aspect) : 20;
+                _v1.copy(visualHeadPos).normalize().multiplyScalar(dynamicDist);
 
                 const cameraLerpAlpha = 1 - Math.exp(-3 * deltaTime); 
                 camera.position.lerp(_v1, cameraLerpAlpha);
