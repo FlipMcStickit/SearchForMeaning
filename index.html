@@ -75,6 +75,19 @@
         button { background: #00ffaa; border: none; padding: 10px 20px; font-weight: bold; cursor: pointer; margin-top: 20px; }
         #pause-ui { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; font-size: 3em; display: none; pointer-events: none; }
 
+        #load-progress {
+            display: none;
+            margin: 0 0 14px 0;
+            font-family: 'Courier New', monospace;
+            font-size: 0.9em;
+            letter-spacing: 1px;
+            color: #ff00ff;
+            text-shadow: 0 0 8px #ff00ff;
+            animation: loadPulse 1.2s ease-in-out infinite;
+        }
+        @keyframes loadPulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
+        #start-button:disabled { opacity: 0.45; cursor: wait; }
+
         #start-screen { 
             position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
             background: radial-gradient(circle, #0a0a20 0%, #000 100%); 
@@ -201,7 +214,8 @@
             </div>
         </div>
 
-        <button onclick="startGame()" style="margin-top: 30px; padding: 15px 30px; font-family: 'Orbitron', sans-serif; letter-spacing: 2px;">INITIATE SEARCH</button>
+        <p id="load-progress" aria-hidden="true">Compacting Fate... Please hold. (0%)</p>
+        <button id="start-button" disabled onclick="startGame()" style="margin-top: 30px; padding: 15px 30px; font-family: 'Orbitron', sans-serif; letter-spacing: 2px;">INITIATE SEARCH</button>
 
         <p class="footer-lore">"May your memory become long."</p>
         <div class="credits">Written using Gemma 4 26b. Quant by Unsloth.</div>
@@ -227,6 +241,7 @@
         import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
         import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
         import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+        import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
         const RADIUS = 10;
         const STEP_DISTANCE = 0.45;
         const BASE_MOVE_INTERVAL = 150; 
@@ -238,6 +253,7 @@
         let isGameOver = false;
         let isPaused = false;
         let gameStarted = false;
+        let gameReady = false;
 
         // The Void (Antagonist)
         let voidEntity = {
@@ -287,21 +303,29 @@
         const pauseUI = document.getElementById('pause-ui');
         let snakePositions = []; 
         let snakeHead = null;         
-        let snakeBodyCores = null;    
-        let snakeBodyGlows = null;    
+        let trailGroup = null;
+        let trailRibbon = null;
+        let trailDust = null;
         let moveDir = new THREE.Vector3(0, 1, 0);
 
-        const segmentCoreGeo = new THREE.SphereGeometry(0.075, 16, 16);
-        const segmentCoreMat = new THREE.MeshBasicMaterial({ color: 0xff1100, transparent: true, opacity: 1.0 });
-        const segmentGlowGeo = new THREE.SphereGeometry(0.175, 16, 16);
-        const segmentGlowMat = new THREE.MeshBasicMaterial({ color: 0xff32ff, transparent: true, opacity: 0.35 });
-
-        const _dummyMatrix = new THREE.Matrix4();
         const MAX_SNAKE_LENGTH = 1000;
+        const TRAIL_RADIAL = 8;
+        const TRAIL_DUST_MAX = 640;
+        const _trailDir = new THREE.Vector3();
+        const _trailRadial = new THREE.Vector3();
+        const _trailBinormal = new THREE.Vector3();
+        const _trailBitangent = new THREE.Vector3();
+        const _trailFallback = new THREE.Vector3(1, 0, 0);
         let inputQueue = [];
         let lastStepTime = 0;
         let foods = [];
         let obstacles = [];
+
+        // Frustum-culling scratch objects for the eye-light visibility toggles
+        let frameCounter = 0;
+        const _frustum = new THREE.Frustum();
+        const _projScreenMatrix = new THREE.Matrix4();
+        const _cullSphere = new THREE.Sphere();
         let vortexSystem = {
             meshSpokes: null,
             meshRings: null,
@@ -315,20 +339,9 @@
             speed: 0.2
             
         };
-        let emberSystem = {
-            mesh: null,
-            maxParticles: 2000,
-            startPositions: null,
-            velocities: null,
-            startTimes: null,
-            maxLives: null,
-            baseColors: null,
-            active: null
-        };
-
         let foodExplosionSystem = {
             mesh: null,
-            maxParticles: 3000,
+            maxParticles: 800,
             startPositions: null,
             velocities: null,
             startTimes: null,
@@ -338,8 +351,10 @@
         };
 
         let smokeSystem = {
-            mesh: new THREE.Group(), 
-            sprites: [],             
+            mesh: null,               
+            positions: null,         
+            sizes: null,             
+            alphas: null,            
             maxParticles: 60, 
             velocities: [],          
             lives: [],               
@@ -357,25 +372,38 @@ const _v3 = new THREE.Vector3();
 const _headNormal = new THREE.Vector3();
 const _desiredUp = new THREE.Vector3();
 const _smokeVec = new THREE.Vector3();
+const _camDir = new THREE.Vector3();
+// Dedicated scratch pads for per-frame head/track math (never aliased elsewhere)
+const _m1 = new THREE.Matrix4();
+const _q1 = new THREE.Quaternion();
+const _trackNormal = new THREE.Vector3();
+const _trackDir = new THREE.Vector3();
+const _trackTangent = new THREE.Vector3();
+const _trackRight = new THREE.Vector3();
+const _trackForward = new THREE.Vector3();
 // New Scratchpad Vectors & Timers
-const _sideDir = new THREE.Vector3();
-const _tempObject = new THREE.Object3D();
 const FOOD_PALETTE = [
     new THREE.Color(0xff00ff), new THREE.Color(0x00ffff),
     new THREE.Color(0xffff00), new THREE.Color(0xffffff),
     new THREE.Color(0x00ffaa), new THREE.Color(0xff7700)
 ];
-const _surfaceNormal = new THREE.Vector3();
-let emberNextIndex = 0;
 let prevFrameTime = 0;
 let deltaTime = 0;
 		
-        function randomPointOnSphere(radius) {
+        function randomPointOnSphere(radius, target) {
             const theta = Math.random() * Math.PI * 2;
             const phi = Math.acos(2 * Math.random() - 1);
+            const sinPhi = Math.sin(phi);
+            if (target) {
+                return target.set(
+                    radius * sinPhi * Math.cos(theta),
+                    radius * sinPhi * Math.sin(theta),
+                    radius * Math.cos(phi)
+                );
+            }
             return new THREE.Vector3(
-                radius * Math.sin(phi) * Math.cos(theta),
-                radius * Math.sin(phi) * Math.sin(theta),
+                radius * sinPhi * Math.cos(theta),
+                radius * sinPhi * Math.sin(theta),
                 radius * Math.cos(phi)
             );
         }
@@ -383,19 +411,24 @@ let deltaTime = 0;
         const scene = new THREE.Scene();
         const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
 		const renderer = new THREE.WebGLRenderer({ antialias: true });
-        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
         renderer.setSize(window.innerWidth, window.innerHeight);
+        // No light casts shadows (the overhead light was removed) — the shadow map is dead weight
+        renderer.shadowMap.enabled = false;
         document.body.appendChild(renderer.domElement);
 
         const composer = new EffectComposer(renderer);
         const renderPass = new RenderPass(scene, camera);
         composer.addPass(renderPass);
 
+        // Note: UnrealBloomPass halves its internal targets internally (setSize(w, h)
+        // creates targets at w/2, h/2), so the bloom is already effectively half-res.
+        // The composer's addPass/setSize re-applies this on resize, keeping it consistent.
         const bloomPass = new UnrealBloomPass(
             new THREE.Vector2(window.innerWidth, window.innerHeight),
             0.75,
-            0.4,  
-            2.0  
+            0.4,
+            2.0
         );
         composer.addPass(bloomPass);
 
@@ -471,6 +504,7 @@ let deltaTime = 0;
         });
         const planet = new THREE.Mesh(new THREE.SphereGeometry(RADIUS, 64, 64), planetMaterial);
         planet.depthWrite = true;
+        planet.receiveShadow = true;
         scene.add(planet);
 
         function setupVortex() {
@@ -626,9 +660,9 @@ let deltaTime = 0;
             vortexSystem.meshRings.material.uniforms.uTime.value = time * 0.001;
         }
 
-        scene.add(new THREE.AmbientLight(0x404040, 2));
-        const mainLight = new THREE.PointLight(0xe0f7fa, 50, 50);
-        scene.add(mainLight);
+        // No overhead light — the only light sources are the snake (glowLight),
+        // the obstacle eyes, the food, and the void.
+
 
 const canvasF = document.createElement('canvas');
 canvasF.width = 64; canvasF.height = 64;
@@ -664,6 +698,11 @@ function createFoodItem() {
         group.add(sprite);
         itemParticles.push(sprite);
     }
+
+    // Food light — a small magenta pool of light around each item
+    const foodLight = new THREE.PointLight(0xff44ff, 2.0, 3.5);
+    group.add(foodLight);
+
     return { position: new THREE.Vector3(), mesh: group, particles: itemParticles };
 }
 
@@ -671,90 +710,6 @@ function createFoodItem() {
 for(let i = 0; i < 2; i++) {
     foods.push(createFoodItem());
 }
-        function setupEmberSystem() {
-            const max = emberSystem.maxParticles;
-            emberSystem.startPositions = new Float32Array(max * 3);
-            emberSystem.velocities = new Float32Array(max * 3);
-            emberSystem.startTimes = new Float32Array(max);
-            emberSystem.maxLives = new Float32Array(max);
-            emberSystem.baseColors = new Float32Array(max * 3);
-            emberSystem.active = new Uint8Array(max);
-
-            const geometry = new THREE.BufferGeometry();
-            geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(max * 3), 3));
-            geometry.setAttribute('aStartPos', new THREE.BufferAttribute(emberSystem.startPositions, 3));
-            geometry.setAttribute('aVelocity', new THREE.BufferAttribute(emberSystem.velocities, 3));
-            geometry.setAttribute('aStartTime', new THREE.BufferAttribute(emberSystem.startTimes, 1));
-            geometry.setAttribute('aMaxLife', new THREE.BufferAttribute(emberSystem.maxLives, 1));
-            geometry.setAttribute('aColor', new THREE.BufferAttribute(emberSystem.baseColors, 3));
-
-            const canvas = document.createElement('canvas');
-            canvas.width = 32; canvas.height = 32;
-            const ctx = canvas.getContext('2d');
-            const grad = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
-            grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
-            grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-            ctx.fillStyle = grad;
-            ctx.fillRect(0, 0, 32, 32);
-            const tex = new THREE.CanvasTexture(canvas);
-
-            const material = new THREE.ShaderMaterial({
-                uniforms: { uTime: { value: 0 } },
-                vertexShader: `
-                    attribute vec3 aStartPos;
-                    attribute vec3 aVelocity;
-                    attribute float aStartTime;
-                    attribute float aMaxLife;
-                    attribute vec3 aColor;
-                    uniform float uTime;
-                    varying vec3 vColor;
-                    varying float vLife;
-
-                    void main() {
-                        float age = uTime - aStartTime;
-                        vLife = age / aMaxLife;
-
-                        if (age < 0.0 || age > aMaxLife) {
-                            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-                        } else {
-                            vec3 basePos = aStartPos + (aVelocity * age);
-
-                            float swirlSpeed = 12.0;
-                            float spread = age * 1.5;
-
-                            vec3 turbulence = vec3(
-                                sin(age * swirlSpeed + aStartPos.x),
-                                cos(age * swirlSpeed * 1.1 + aStartPos.y),
-                                sin(age * swirlSpeed * 0.9 + aStartPos.z)
-                            ) * spread;
-
-                            vec3 currentPos = basePos + turbulence;
-
-                            vec4 mvPosition = modelViewMatrix * vec4(currentPos, 1.0);
-                            gl_Position = projectionMatrix * mvPosition;
-                            gl_PointSize = 4.0 * (1.0 - vLife);
-                        }
-                        vColor = aColor;
-                    }
-                `,
-                fragmentShader: `
-                    varying vec3 vColor;
-                    varying float vLife;
-                    void main() {
-                        if (vLife > 1.0) discard;
-                        float alpha = 1.0 - vLife;
-                        gl_FragColor = vec4(vColor, alpha);
-                    }
-                `,
-                transparent: true,
-                blending: THREE.AdditiveBlending,
-                depthWrite: false
-            });
-
-            emberSystem.mesh = new THREE.Points(geometry, material);
-            scene.add(emberSystem.mesh);
-        }
-
         function setupFoodExplosionSystem() {
             const max = foodExplosionSystem.maxParticles;
             foodExplosionSystem.startPositions = new Float32Array(max * 3);
@@ -838,26 +793,60 @@ for(let i = 0; i < 2; i++) {
             canvas.width = 128; canvas.height = 128;
             const ctx = canvas.getContext('2d');
             const grad = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
-            grad.addColorStop(0, 'rgba(200, 200, 200, 0.3)'); 
+            grad.addColorStop(0, 'rgba(200, 200, 200, 0.3)');
             grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
             ctx.fillStyle = grad;
             ctx.fillRect(0, 0, 128, 128);
             const tex = new THREE.CanvasTexture(canvas);
 
-            const spriteMat = new THREE.SpriteMaterial({ 
-                map: tex, 
-                transparent: true, 
-                blending: THREE.NormalBlending,
+            const smokeMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uColor: { value: new THREE.Color(0x99ffaa) },
+                    uTexture: { value: tex },
+                    uScale: { value: 1 }
+                },
+                vertexShader: `
+                    attribute float aSize;
+                    attribute float aAlpha;
+                    varying float vAlpha;
+                    uniform float uScale;
+                    void main() {
+                        vAlpha = aAlpha;
+                        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                        gl_PointSize = min(aSize * uScale / -mvPosition.z, 1024.0);
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    uniform vec3 uColor;
+                    uniform sampler2D uTexture;
+                    varying float vAlpha;
+                    void main() {
+                        vec4 tex = texture2D(uTexture, gl_PointCoord);
+                        gl_FragColor = vec4(uColor * tex.rgb, tex.a * vAlpha);
+                    }
+                `,
+                transparent: true,
                 depthWrite: false,
-                color: 0x99ffaa
+                blending: THREE.NormalBlending
             });
 
-            scene.add(smokeSystem.mesh);
+            const max = smokeSystem.maxParticles;
+            smokeSystem.positions = new Float32Array(max * 3);
+            smokeSystem.sizes = new Float32Array(max);
+            smokeSystem.alphas = new Float32Array(max);
 
-            for (let i = 0; i < smokeSystem.maxParticles; i++) {
-                const sprite = new THREE.Sprite(spriteMat);
-                smokeSystem.mesh.add(sprite);
-                smokeSystem.sprites.push(sprite);
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(smokeSystem.positions, 3).setUsage(THREE.DynamicDrawUsage));
+            geo.setAttribute('aSize', new THREE.BufferAttribute(smokeSystem.sizes, 1).setUsage(THREE.DynamicDrawUsage));
+            geo.setAttribute('aAlpha', new THREE.BufferAttribute(smokeSystem.alphas, 1).setUsage(THREE.DynamicDrawUsage));
+
+            const pts = new THREE.Points(geo, smokeMat);
+            pts.frustumCulled = false;
+            smokeSystem.mesh = pts;
+            scene.add(pts);
+
+            for (let i = 0; i < max; i++) {
                 smokeSystem.velocities.push(new THREE.Vector3());
                 smokeSystem.lives.push(0);
                 smokeSystem.maxLives.push(0);
@@ -867,13 +856,13 @@ for(let i = 0; i < 2; i++) {
         }
 
         function respawnSmoke(i) {
-            const pos = randomPointOnSphere(RADIUS - 3.0);
-            const sprite = smokeSystem.sprites[i];
+            randomPointOnSphere(RADIUS - 3.0, _smokeVec);
+            const i3 = i * 3;
+            smokeSystem.positions[i3] = _smokeVec.x;
+            smokeSystem.positions[i3 + 1] = _smokeVec.y;
+            smokeSystem.positions[i3 + 2] = _smokeVec.z;
 
-            sprite.position.copy(pos);
-
-            const size = 3.0 + Math.random() * 8.0;
-            sprite.scale.set(size, size, 1);
+            smokeSystem.sizes[i] = 3.0 + Math.random() * 8.0;
 
             smokeSystem.velocities[i].set(
                 (Math.random() - 0.5) * 0.02,
@@ -887,69 +876,385 @@ for(let i = 0; i < 2; i++) {
         }
 
 	
+        // 3D value noise + fbm — shared by the head core shader and the trail shader
+        const NOISE_GLSL = `
+            float hash3(vec3 p) {
+                p = fract(p * 0.3183099 + 0.1);
+                p *= 17.0;
+                return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+            }
+            float noise3(vec3 p) {
+                vec3 i = floor(p);
+                vec3 f = fract(p);
+                f = f * f * (3.0 - 2.0 * f);
+                return mix(
+                    mix(mix(hash3(i + vec3(0.0, 0.0, 0.0)), hash3(i + vec3(1.0, 0.0, 0.0)), f.x),
+                        mix(hash3(i + vec3(0.0, 1.0, 0.0)), hash3(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+                    mix(mix(hash3(i + vec3(0.0, 0.0, 1.0)), hash3(i + vec3(1.0, 0.0, 1.0)), f.x),
+                        mix(hash3(i + vec3(0.0, 1.0, 1.0)), hash3(i + vec3(1.0, 1.0, 1.0)), f.x), f.y),
+                    f.z);
+            }
+            float fbm3(vec3 p) {
+                float v = 0.0;
+                float a = 0.5;
+                for (int i = 0; i < 4; i++) {
+                    v += a * noise3(p);
+                    p = p * 2.1 + vec3(13.7, 7.3, 3.1);
+                    a *= 0.5;
+                }
+                return v;
+            }
+        `;
+
         function createHead() {
             const group = new THREE.Group();
 
-            // 1. Create a "High-Density" glow texture
-            const canvas = document.createElement('canvas');
-            canvas.width = 256; canvas.height = 256;
-            const context = canvas.getContext('2d');
+            const noiseGLSL = NOISE_GLSL;
 
-            // We make the colors stay much stronger for longer (0.0 to 0.6) 
-            // before they start fading, creating a "solid" core.
-            const grad = context.createRadialGradient(128, 128, 0, 128, 128, 128);
-            grad.addColorStop(0, 'rgba(255, 255, 255, 1)');   // White-hot center
-            grad.addColorStop(0.3, 'rgba(255, 200, 0, 1)');   // Bright Yellow/Orange
-            grad.addColorStop(0.6, 'rgba(255, 50, 0, 0.8)');  // Intense Red
-            grad.addColorStop(1, 'rgba(0, 0, 0, 0)');         // Quick fade at the very edge
+            // 1. White-hot core — tiny bright sphere at the heart of the head
+            const whiteCore = new THREE.Mesh(
+                new THREE.SphereGeometry(0.085, 24, 24),
+                new THREE.MeshBasicMaterial({
+                    color: 0xffffff,
+                    transparent: true,
+                    blending: THREE.AdditiveBlending
+                })
+            );
+            group.add(whiteCore);
 
-            context.fillStyle = grad;
-            context.fillRect(0, 0, 256, 256);
-
-            const glowTexture = new THREE.CanvasTexture(canvas);
-            glowTexture.colorSpace = THREE.SRGBColorSpace;            
-
-            const scale = 0.4; 
-            const baseMatParams = { 
-                map: glowTexture, 
-                transparent: true, 
-                blending: THREE.AdditiveBlending, 
-                side: THREE.DoubleSide 
-            };
-
-            // 2. Create the Core (Fiery Red) - Slightly larger to feel more substantial
-            const coreMat = new THREE.MeshBasicMaterial({ ...baseMatParams, color: 0xff0000 });
-            const core = new THREE.Mesh(new THREE.SphereGeometry(0.25 * scale, 32, 32), coreMat);
-            core.scale.set(1.2, 0.9, 1.2); 
+            // 2. Shader core — churning, noise-displaced fire shell
+            const coreMaterial = new THREE.ShaderMaterial({
+                uniforms: { uTime: { value: 0 } },
+                vertexShader: `
+                    uniform float uTime;
+                    varying vec3 vNormal;
+                    varying vec3 vViewDir;
+                    varying vec3 vPos;
+                    varying float vChurn;
+                    ${noiseGLSL}
+                    void main() {
+                        float n = fbm3(position * 20.0 + vec3(0.0, uTime * 1.6, uTime * 0.9));
+                        vec3 displaced = position + normal * (n - 0.5) * 0.08;
+                        vChurn = n;
+                        vPos = position;
+                        vNormal = normalize(normalMatrix * normal);
+                        vec4 mvPosition = modelViewMatrix * vec4(displaced, 1.0);
+                        vViewDir = -mvPosition.xyz;
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    uniform float uTime;
+                    varying vec3 vNormal;
+                    varying vec3 vViewDir;
+                    varying vec3 vPos;
+                    varying float vChurn;
+                    ${noiseGLSL}
+                    void main() {
+                        float fresnel = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewDir))), 2.5);
+                        float fine = fbm3(vPos * 40.0 + vec3(0.0, uTime * 2.2, uTime * 1.4));
+                        float t = vChurn * 0.65 + fine * 0.35;
+                        vec3 deepRed = vec3(0.5, 0.02, 0.0);
+                        vec3 red = vec3(1.0, 0.12, 0.0);
+                        vec3 orange = vec3(1.0, 0.42, 0.04);
+                        vec3 yellow = vec3(1.0, 0.85, 0.22);
+                        vec3 white = vec3(1.0, 0.98, 0.9);
+                        vec3 fire = mix(deepRed, red, smoothstep(0.05, 0.38, t));
+                        fire = mix(fire, orange, smoothstep(0.38, 0.58, t));
+                        fire = mix(fire, yellow, smoothstep(0.58, 0.78, t));
+                        fire = mix(fire, white, smoothstep(0.78, 0.95, t));
+                        fire += vec3(1.0, 0.45, 0.1) * fresnel * 0.9;
+                        gl_FragColor = vec4(fire * 1.7, 0.85);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                side: THREE.DoubleSide
+            });
+            const core = new THREE.Mesh(new THREE.SphereGeometry(0.15, 48, 48), coreMaterial);
             group.add(core);
 
-            // 3. Create the Aura (Stacked for Density)
-            // We pack the scales closer (0.45, 0.55, 0.65) so they overlap heavily
-            const auraMat1 = new THREE.MeshBasicMaterial({ ...baseMatParams, color: 0xff4400, opacity: 0.7 });
-            const auraMat2 = new THREE.MeshBasicMaterial({ ...baseMatParams, color: 0xff8800, opacity: 0.5 });
-            const auraMat3 = new THREE.MeshBasicMaterial({ ...baseMatParams, color: 0xffaa00, opacity: 0.4 });
+            // 3. Fresnel shell — additive plasma bubble around the core
+            const shellMaterial = new THREE.ShaderMaterial({
+                uniforms: { uTime: { value: 0 } },
+                vertexShader: `
+                    varying vec3 vNormal;
+                    varying vec3 vViewDir;
+                    void main() {
+                        vNormal = normalize(normalMatrix * normal);
+                        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                        vViewDir = -mvPosition.xyz;
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    uniform float uTime;
+                    varying vec3 vNormal;
+                    varying vec3 vViewDir;
+                    void main() {
+                        float fresnel = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewDir))), 3.5);
+                        float shimmer = 0.85 + 0.15 * sin(uTime * 3.0 + vNormal.x * 8.0 + vNormal.y * 6.0);
+                        vec3 color = vec3(1.0, 0.42, 0.08);
+                        gl_FragColor = vec4(color * fresnel * shimmer * 1.6, fresnel);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending
+            });
+            const shell = new THREE.Mesh(new THREE.SphereGeometry(0.26, 32, 32), shellMaterial);
+            group.add(shell);
 
-            const aura1 = new THREE.Mesh(new THREE.SphereGeometry(0.45 * scale, 32, 32), auraMat1);
-            aura1.scale.set(1.2, 1.1, 1.2); 
-            group.add(aura1);
-
-            const aura2 = new THREE.Mesh(new THREE.SphereGeometry(0.55 * scale, 32, 32), auraMat2);
-            aura2.rotation.set(Math.PI / 3, Math.PI / 4, 0); 
-            aura2.scale.set(1.1, 1.3, 1.1); 
-            group.add(aura2);
-
-            const aura3 = new THREE.Mesh(new THREE.SphereGeometry(0.65 * scale, 32, 32), auraMat3);
-            aura3.rotation.set(0, Math.PI / 2, Math.PI / 3); 
-            group.add(aura3);
-
-            // Increased light intensity to match the denser visual
-            const glowLight = new THREE.PointLight(0xff4400, 150, 12); 
+            // 4. Flickering point light
+            const glowLight = new THREE.PointLight(0xff4400, 150, 12);
             group.add(glowLight);
 
             group.userData.isPlasma = true;
+            group.userData.flickerLight = glowLight;
+            group.userData.coreMaterial = coreMaterial;
+            group.userData.shellMaterial = shellMaterial;
             return group;
         }
 
+        // ----------------------------------------------------------------------
+        // Trail: continuous plasma comet trail with a cosmically dusty aura.
+        // A pre-allocated ribbon tube + dust particle field, both rebuilt every
+        // frame from the visual snake positions, so it grows as Kevin consumes
+        // The Flames of Knowledge. Collision is unchanged (still uses snakePositions).
+        // ----------------------------------------------------------------------
+        function createTrail() {
+            const group = new THREE.Group();
+            const MAX = MAX_SNAKE_LENGTH;
+            const radial = TRAIL_RADIAL;
+            const vertCount = MAX * radial;
+
+            const positions = new Float32Array(vertCount * 3);
+            const normals = new Float32Array(vertCount * 3);
+            const aSeg = new Float32Array(vertCount);
+            const aAngle = new Float32Array(vertCount);
+            for (let i = 0; i < MAX; i++) {
+                for (let j = 0; j < radial; j++) {
+                    const k = i * radial + j;
+                    aSeg[k] = i;
+                    aAngle[k] = (j / radial) * Math.PI * 2;
+                }
+            }
+            const indices = new Uint32Array((MAX - 1) * radial * 6);
+            let w = 0;
+            for (let i = 0; i < MAX - 1; i++) {
+                for (let j = 0; j < radial; j++) {
+                    const j2 = (j + 1) % radial;
+                    const a = i * radial + j, b = i * radial + j2;
+                    const c = (i + 1) * radial + j, d = (i + 1) * radial + j2;
+                    indices[w++] = a; indices[w++] = c; indices[w++] = b;
+                    indices[w++] = b; indices[w++] = c; indices[w++] = d;
+                }
+            }
+            const ribbonGeo = new THREE.BufferGeometry();
+            ribbonGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            ribbonGeo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+            ribbonGeo.setAttribute('aSeg', new THREE.BufferAttribute(aSeg, 1));
+            ribbonGeo.setAttribute('aAngle', new THREE.BufferAttribute(aAngle, 1));
+            ribbonGeo.setIndex(new THREE.BufferAttribute(indices, 1));
+            ribbonGeo.setDrawRange(0, 0);
+
+            const ribbonMat = new THREE.ShaderMaterial({
+                uniforms: { uTime: { value: 0 }, uCount: { value: 0 } },
+                vertexShader: `
+                    attribute float aSeg;
+                    attribute float aAngle;
+                    uniform float uCount;
+                    varying float vT;
+                    varying float vAngle;
+                    varying vec3 vNormal;
+                    varying vec3 vViewDir;
+                    void main() {
+                        vT = (uCount > 1.0) ? (aSeg / max(uCount - 1.0, 1.0)) : 0.0;
+                        vAngle = aAngle;
+                        vNormal = normalize(normalMatrix * normal);
+                        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                        vViewDir = -mvPosition.xyz;
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    uniform float uTime;
+                    varying float vT;
+                    varying float vAngle;
+                    varying vec3 vNormal;
+                    varying vec3 vViewDir;
+                    ${NOISE_GLSL}
+                    void main() {
+                        float fresnel = pow(1.0 - abs(dot(normalize(vNormal), normalize(vViewDir))), 2.2);
+                        float fine = fbm3(vec3(vT * 18.0, vAngle * 1.5, uTime * 1.15));
+                        float shimmer = 0.78 + 0.22 * sin(uTime * 3.4 + vT * 46.0 + vAngle * 2.5);
+                        vec3 kevinCore = vec3(1.0, 0.95, 0.78);
+                        vec3 kevin = vec3(1.0, 0.34, 0.05);
+                        vec3 flames = vec3(1.0, 0.20, 0.88);
+                        vec3 dust = vec3(0.60, 0.30, 0.95);
+                        vec3 color = mix(kevinCore, kevin, smoothstep(0.0, 0.10, vT));
+                        color = mix(color, flames, smoothstep(0.10, 0.62, vT));
+                        color = mix(color, dust, smoothstep(0.62, 1.0, vT));
+                        color += vec3(1.0, 0.55, 0.25) * (fine - 0.5) * 0.7;
+                        float tailFade = 1.0 - smoothstep(0.55, 1.0, vT) * 0.62;
+                        float alpha = (0.32 + 0.55 * fresnel) * shimmer * tailFade;
+                        gl_FragColor = vec4(color * (1.15 + fresnel * 0.9), alpha);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                side: THREE.DoubleSide,
+                depthWrite: false
+            });
+            const ribbon = new THREE.Mesh(ribbonGeo, ribbonMat);
+            ribbon.frustumCulled = false;
+            ribbon.castShadow = false;
+            group.add(ribbon);
+
+            // --- cosmic dust aura ---
+            const dustMax = TRAIL_DUST_MAX;
+            const dPositions = new Float32Array(dustMax * 3);
+            const dSeed = new Float32Array(dustMax);
+            const dPhase = new Float32Array(dustMax);
+            const dSize = new Float32Array(dustMax);
+            const dMags = new Float32Array(dustMax);
+            const dDirs = new Float32Array(dustMax * 3);
+            for (let i = 0; i < dustMax; i++) {
+                dSeed[i] = Math.random();
+                dPhase[i] = Math.random() * Math.PI * 2;
+                dSize[i] = 0.07 + Math.random() * 0.16;
+                dMags[i] = 0.12 + Math.random() * 0.36;
+                const v = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+                dDirs[i * 3] = v.x; dDirs[i * 3 + 1] = v.y; dDirs[i * 3 + 2] = v.z;
+            }
+            const dustGeo = new THREE.BufferGeometry();
+            dustGeo.setAttribute('position', new THREE.BufferAttribute(dPositions, 3));
+            dustGeo.setAttribute('aSeed', new THREE.BufferAttribute(dSeed, 1));
+            dustGeo.setAttribute('aPhase', new THREE.BufferAttribute(dPhase, 1));
+            dustGeo.setAttribute('aSize', new THREE.BufferAttribute(dSize, 1));
+            dustGeo.setDrawRange(0, 0);
+            const dustMat = new THREE.ShaderMaterial({
+                uniforms: { uTime: { value: 0 } },
+                vertexShader: `
+                    attribute float aSeed;
+                    attribute float aPhase;
+                    attribute float aSize;
+                    uniform float uTime;
+                    varying float vTwinkle;
+                    varying float vT;
+                    void main() {
+                        vT = aSeed;
+                        vTwinkle = 0.55 + 0.45 * sin(uTime * 2.4 + aPhase * 3.1);
+                        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                        gl_PointSize = aSize * (1000.0 / -mvPosition.z);
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    varying float vTwinkle;
+                    varying float vT;
+                    void main() {
+                        float d = length(gl_PointCoord - vec2(0.5));
+                        float alpha = smoothstep(0.5, 0.05, d);
+                        alpha *= vTwinkle * 0.8;
+                        alpha *= 1.0 - vT * 0.6;
+                        vec3 kevin = vec3(1.0, 0.42, 0.10);
+                        vec3 flames = vec3(1.0, 0.28, 0.92);
+                        vec3 color = mix(kevin, flames, smoothstep(0.0, 0.75, vT));
+                        gl_FragColor = vec4(color * 1.6, alpha);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+            const dust = new THREE.Points(dustGeo, dustMat);
+            dust.frustumCulled = false;
+            dust.castShadow = false;
+            dust.userData.mags = dMags;
+            dust.userData.dirs = dDirs;
+            group.add(dust);
+
+            group.userData.ribbon = ribbon;
+            group.userData.dust = dust;
+            return group;
+        }
+
+        function updateTrail(time) {
+            if (!trailRibbon) return;
+            const bodyCount = Math.max(0, Math.min(snakePositions.length - 1, MAX_SNAKE_LENGTH));
+            if (bodyCount < 1) {
+                trailRibbon.geometry.setDrawRange(0, 0);
+                return;
+            }
+            const geo = trailRibbon.geometry;
+            const posAttr = geo.attributes.position;
+            const nrmAttr = geo.attributes.normal;
+            const positions = posAttr.array;
+            const normals = nrmAttr.array;
+            const inv = bodyCount > 1 ? 1 / (bodyCount - 1) : 0;
+
+            for (let r = 0; r < bodyCount; r++) {
+                const c = visualSnakePositions[r + 1];
+                const headSide = r > 0 ? visualSnakePositions[r] : visualSnakePositions[0];
+                const tailSide = r < bodyCount - 1 ? visualSnakePositions[r + 2] : c;
+                const dir = _trailDir.subVectors(tailSide, headSide);
+                if (dir.lengthSq() < 1e-8) dir.subVectors(c, headSide);
+                if (dir.lengthSq() < 1e-8) dir.copy(moveDir);
+                dir.normalize();
+                const radial = _trailRadial.copy(c).normalize();
+                const binormal = _trailBinormal.crossVectors(radial, dir);
+                if (binormal.lengthSq() < 1e-8) binormal.crossVectors(radial, _trailFallback);
+                binormal.normalize();
+                const bitangent = _trailBitangent.crossVectors(dir, binormal).normalize();
+                const t = bodyCount > 1 ? r * inv : 0;
+                const radius = 0.22 * (1 - t) + 0.05 * t;
+                for (let j = 0; j < TRAIL_RADIAL; j++) {
+                    const theta = (j / TRAIL_RADIAL) * Math.PI * 2;
+                    const cos = Math.cos(theta), sin = Math.sin(theta);
+                    const nx = binormal.x * cos + bitangent.x * sin;
+                    const ny = binormal.y * cos + bitangent.y * sin;
+                    const nz = binormal.z * cos + bitangent.z * sin;
+                    const k = (r * TRAIL_RADIAL + j) * 3;
+                    positions[k] = c.x + nx * radius;
+                    positions[k + 1] = c.y + ny * radius;
+                    positions[k + 2] = c.z + nz * radius;
+                    normals[k] = nx; normals[k + 1] = ny; normals[k + 2] = nz;
+                }
+            }
+            posAttr.needsUpdate = true;
+            nrmAttr.needsUpdate = true;
+            geo.setDrawRange(0, Math.max(0, bodyCount - 1) * TRAIL_RADIAL * 6);
+            trailRibbon.material.uniforms.uTime.value = time;
+            trailRibbon.material.uniforms.uCount.value = bodyCount;
+        }
+
+        function updateDust(time) {
+            if (!trailDust) return;
+            const bodyCount = Math.max(0, Math.min(snakePositions.length - 1, MAX_SNAKE_LENGTH));
+            if (bodyCount < 1) {
+                trailDust.geometry.setDrawRange(0, 0);
+                return;
+            }
+            const geo = trailDust.geometry;
+            const posAttr = geo.attributes.position;
+            const positions = posAttr.array;
+            const seeds = geo.attributes.aSeed.array;
+            const phases = geo.attributes.aPhase.array;
+            const mags = trailDust.userData.mags;
+            const dirs = trailDust.userData.dirs;
+            const count = Math.min(TRAIL_DUST_MAX, bodyCount * 3);
+            for (let i = 0; i < count; i++) {
+                const r = Math.floor(seeds[i] * (bodyCount - 1));
+                const c = visualSnakePositions[r + 1];
+                const d = mags[i] + Math.sin(time * 1.15 + phases[i]) * 0.10;
+                positions[i * 3] = c.x + dirs[i * 3] * d;
+                positions[i * 3 + 1] = c.y + dirs[i * 3 + 1] * d;
+                positions[i * 3 + 2] = c.z + dirs[i * 3 + 2] * d;
+            }
+            posAttr.needsUpdate = true;
+            geo.setDrawRange(0, count);
+            trailDust.material.uniforms.uTime.value = time;
+        }
 
 
 function spawnFood(index) {
@@ -994,114 +1299,297 @@ function spawnFood(index) {
     foods[index].mesh.position.copy(newFoodPos);
 }
 
-        function spawnObstacle() {
-            const baseSize = 0.6;
-            const geometry = new THREE.IcosahedronGeometry(baseSize, 0);
-            const positionAttribute = geometry.getAttribute('position');
-            const vertex = new THREE.Vector3();
+        function createMoaiHead() {
+            const group = new THREE.Group();
+            const headParts = new THREE.Group();
 
-            const displacementMap = new Map();
-
-            for (let i = 0; i < positionAttribute.count; i++) {
-                vertex.fromBufferAttribute(positionAttribute, i);
-
-                const key = `${vertex.x.toFixed(3)},${vertex.y.toFixed(3)},${vertex.z.toFixed(3)}`;
-
-                let factor;
-                if (displacementMap.has(key)) {
-                    factor = displacementMap.get(key);
-                } else {
-                    factor = 0.4 + Math.random() * 0.5;
-                    displacementMap.set(key, factor);
-                }
-
-                vertex.multiplyScalar(factor);
-                positionAttribute.setXYZ(i, vertex.x, vertex.y, vertex.z);
-            }
-
-            positionAttribute.needsUpdate = true;
-            geometry.computeVertexNormals();
-
-            const iceShades = [0xf0faff, 0xadd8e6, 0x00b4d8, 0x0077b6, 0x03045e];
-
-            const randomColor = iceShades[Math.floor(Math.random() * iceShades.length)];
-
-            const material = new THREE.MeshPhongMaterial({ 
-                color: randomColor,          
-                emissive: randomColor,       
-                emissiveIntensity: 0.6,      
-                flatShading: true 
+            // Deep blue slate palette — dark base so the warm snake light adds
+            // little diffuse warmth, with a strong saturated blue emissive so
+            // the blue glows through regardless of lighting
+            const stoneTones = [0x2e4f8a, 0x274a7d, 0x35588f, 0x3a5f96, 0x223d6b];
+            const stoneColor = stoneTones[Math.floor(Math.random() * stoneTones.length)];
+            const stoneMat = new THREE.MeshPhongMaterial({
+                color: stoneColor, emissive: 0x4a7fd4, emissiveIntensity: 1.5,
+                flatShading: true, shininess: 8
+            });
+            const darkStoneMat = new THREE.MeshPhongMaterial({
+                color: 0x16233a, emissive: 0x1a2c4d, emissiveIntensity: 0.5,
+                flatShading: true, shininess: 5
             });
 
-            const obs = new THREE.Mesh(geometry, material);
+            // Soft radial glow for the eye halos
+            const glowCanvas = document.createElement('canvas');
+            glowCanvas.width = 64; glowCanvas.height = 64;
+            const glowCtx = glowCanvas.getContext('2d');
+            const glowGrad = glowCtx.createRadialGradient(32, 32, 0, 32, 32, 32);
+            // Neutral white gradient — the material color tints it, so every
+            // palette color glows cleanly instead of being pulled toward warm.
+            glowGrad.addColorStop(0, 'rgba(255,255,255,1)');
+            glowGrad.addColorStop(0.35, 'rgba(255,255,255,0.85)');
+            glowGrad.addColorStop(1, 'rgba(255,255,255,0)');
+            glowCtx.fillStyle = glowGrad;
+            glowCtx.fillRect(0, 0, 64, 64);
+            const glowTexture = new THREE.CanvasTexture(glowCanvas);
+            glowTexture.colorSpace = THREE.SRGBColorSpace;
 
-            const scaleFactor = 0.7 + Math.random() * 2.3; 
+            // Wide spread of hues across the wheel — warm ambers through cool
+            // blues/purples, plus a few neon accents and a white-hot option.
+            const glowColors = [
+                0xff5a3c, // red-orange
+                0xffb347, // amber
+                0xffd54d, // yellow
+                0x9dff3a, // lime
+                0x4dff5b, // green
+                0x66ffcc, // mint
+                0x2de1ff, // cyan
+                0x5bc8ff, // sky blue
+                0x7c6bff, // violet
+                0xb56bff, // purple
+                0xff6b9d, // pink
+                0xf2f2ff, // white-hot
+            ];
+            const eyeGlowColor = glowColors[Math.floor(Math.random() * glowColors.length)];
+            const flickerSeed = Math.random() * Math.PI * 2;
+            const eyes = [];
+
+            // Static parts are baked into their geometry and merged into one mesh
+            // each (stone + dark), keeping draw calls low. The brow lobes, jaw
+            // and eye meshes stay separate so the brow-raise / jaw-drop animation
+            // has stable, individually-addressable parts.
+            const stoneGeos = [];
+            const darkGeos = [];
+            const eyeGeos = [];
+            const eyeLights = [];
+
+            function queuePart(geo, mat, x, y, z, rx, ry, rz, sx, sy, sz) {
+                const m4 = new THREE.Matrix4();
+                const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(rx || 0, ry || 0, rz || 0));
+                m4.compose(
+                    new THREE.Vector3(x, y, z),
+                    q,
+                    new THREE.Vector3(sx === undefined ? 1 : sx, sy === undefined ? 1 : sy, sz === undefined ? 1 : sz)
+                );
+                geo.applyMatrix4(m4);
+                (mat === stoneMat ? stoneGeos : darkGeos).push(geo);
+            }
+
+            // Skull: lowered rounded cranium, tapered face, narrow jaw
+            queuePart(new THREE.SphereGeometry(0.55, 20, 16), stoneMat, 0, 0.34, -0.02, 0, 0, 0, 1.0, 0.70, 0.92);
+
+            // Face — flattened box under the dome
+            queuePart(new THREE.BoxGeometry(0.90, 0.72, 0.66), stoneMat, 0, -0.28, 0.10);
+
+            // Jaw — heavy, jutting-forward box with a flat chin slab for a severe
+            // underbite / bulldog read. Lowers straight down (no hinge), so the
+            // chin and mouth ride along as children of the jaw group.
+            const jawGroup = new THREE.Group();
+            jawGroup.position.set(0, -0.50, -0.18);
+            headParts.add(jawGroup);
+            const jawBoxGeo = new THREE.BoxGeometry(0.86, 0.40, 0.56);
+            jawBoxGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(0, -0.18, 0.50));
+            const chinGeo = new THREE.BoxGeometry(0.90, 0.13, 0.48);
+            chinGeo.applyMatrix4(new THREE.Matrix4().makeTranslation(0, -0.34, 0.58));
+            const jawMesh = new THREE.Mesh(mergeGeometries([jawBoxGeo, chinGeo]), stoneMat);
+            jawMesh.castShadow = true;
+            jawMesh.receiveShadow = true;
+            jawGroup.add(jawMesh);
+
+            // Brow ridge overhanging the eyes — split into left and right lobes
+            // so each can raise and tilt independently (surprised, not angry).
+            // Kept separate from the baked geometry so the brow-raise / rotation
+            // animation has stable, individually-addressable parts.
+            const browGeo = new THREE.BoxGeometry(0.46, 0.20, 0.30);
+            const browLeft = new THREE.Mesh(browGeo, stoneMat);
+            browLeft.position.set(-0.25, 0.24, 0.40);
+            browLeft.rotation.x = -0.15;
+            browLeft.castShadow = true;
+            browLeft.receiveShadow = true;
+            headParts.add(browLeft);
+            const browRight = new THREE.Mesh(browGeo, stoneMat);
+            browRight.position.set(0.25, 0.24, 0.40);
+            browRight.rotation.x = -0.15;
+            browRight.castShadow = true;
+            browRight.receiveShadow = true;
+            headParts.add(browRight);
+
+            // Dark outline strips on the upper and outside edges of each lobe,
+            // so the brow reads as a separate feature against the dome. Children
+            // of the lobes, so they follow the raise / tilt animation. The
+            // geometries are shared between the two lobes.
+            const topOutlineGeo = new THREE.BoxGeometry(0.48, 0.05, 0.34);
+            const outerOutlineGeo = new THREE.BoxGeometry(0.05, 0.22, 0.32);
+            function addBrowOutline(browMesh, outerSign) {
+                const topOutline = new THREE.Mesh(topOutlineGeo, darkStoneMat);
+                topOutline.position.set(0, 0.10, 0);
+                topOutline.castShadow = true;
+                topOutline.receiveShadow = true;
+                browMesh.add(topOutline);
+                const outerOutline = new THREE.Mesh(outerOutlineGeo, darkStoneMat);
+                outerOutline.position.set(outerSign * 0.235, 0, 0);
+                outerOutline.castShadow = true;
+                outerOutline.receiveShadow = true;
+                browMesh.add(outerOutline);
+            }
+            addBrowOutline(browLeft, -1);
+            addBrowOutline(browRight, 1);
+
+            // Eye sockets — dark recessed boxes
+            queuePart(new THREE.BoxGeometry(0.28, 0.20, 0.14), darkStoneMat, -0.24, 0.02, 0.34);
+            queuePart(new THREE.BoxGeometry(0.28, 0.20, 0.14), darkStoneMat, 0.24, 0.02, 0.34);
+
+            // Glowing slit eyes inside the sockets + additive halo sprites
+            const eyeMat = new THREE.MeshBasicMaterial({ color: eyeGlowColor, transparent: true, opacity: 1 });
+            for (const sx of [-1, 1]) {
+                // Bake the two eye boxes into one merged geometry (they share eyeMat)
+                const eyeGeo = new THREE.BoxGeometry(0.24, 0.09, 0.08);
+                const eyeM4 = new THREE.Matrix4();
+                const eyeQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, sx * -0.12));
+                eyeM4.compose(new THREE.Vector3(sx * 0.24, 0.02, 0.38), eyeQ, new THREE.Vector3(1, 1, 1));
+                eyeGeo.applyMatrix4(eyeM4);
+                eyeGeos.push(eyeGeo);
+                const haloMat = new THREE.SpriteMaterial({
+                    map: glowTexture, color: eyeGlowColor, blending: THREE.AdditiveBlending,
+                    transparent: true, opacity: 0.8, depthWrite: false
+                });
+                const halo = new THREE.Sprite(haloMat);
+                halo.position.set(sx * 0.24, 0.02, 0.48);
+                halo.scale.set(0.6, 0.6, 1);
+                headParts.add(halo);
+                // Each eye is its own light source
+                const eyeLight = new THREE.PointLight(eyeGlowColor, 1.5, 3.0);
+                eyeLight.position.set(sx * 0.24, 0.02, 0.42);
+                headParts.add(eyeLight);
+                eyeLights.push(eyeLight);
+                eyes.push({ eyeMat, haloMat, halo });
+            }
+
+            // Merge the two eye boxes into a single mesh
+            const mergedEyes = mergeGeometries(eyeGeos);
+            const eyeMesh = new THREE.Mesh(mergedEyes, eyeMat);
+            eyeMesh.castShadow = false;
+            eyeMesh.receiveShadow = false;
+            headParts.add(eyeMesh);
+
+            // Nasal cavity — dark recessed inset framed by a stone ridge
+            queuePart(new THREE.BoxGeometry(0.20, 0.28, 0.14), darkStoneMat, 0, -0.26, 0.43);
+            queuePart(new THREE.BoxGeometry(0.30, 0.06, 0.14), stoneMat, 0, -0.10, 0.44);
+            queuePart(new THREE.BoxGeometry(0.30, 0.06, 0.14), stoneMat, 0, -0.42, 0.44);
+            queuePart(new THREE.BoxGeometry(0.05, 0.28, 0.14), stoneMat, -0.13, -0.26, 0.44);
+            queuePart(new THREE.BoxGeometry(0.05, 0.28, 0.14), stoneMat, 0.13, -0.26, 0.44);
+
+            // Mouth — dark slit on the jaw (child of the jaw group so it lowers with it)
+            const mouthMesh = new THREE.Mesh(new THREE.BoxGeometry(0.54, 0.13, 0.14), darkStoneMat);
+            mouthMesh.position.set(0, -0.24, 0.71);
+            mouthMesh.castShadow = true;
+            mouthMesh.receiveShadow = true;
+            jawGroup.add(mouthMesh);
+
+            // Attached ears sunk into the face sides
+            queuePart(new THREE.BoxGeometry(0.24, 0.46, 0.26), stoneMat, -0.45, -0.28, 0.0, 0, 0, 0.05);
+            queuePart(new THREE.BoxGeometry(0.24, 0.46, 0.26), stoneMat, 0.45, -0.28, 0.0, 0, 0, -0.05);
+
+            // Truncated neck / base
+            queuePart(new THREE.BoxGeometry(0.58, 0.42, 0.48), darkStoneMat, 0, -0.93, 0.0);
+
+            // No pukao — dome is lowered and left bare
+
+            // Merge the static stone and dark parts into one mesh each
+            const mergedStone = mergeGeometries(stoneGeos);
+            const stoneMesh = new THREE.Mesh(mergedStone, stoneMat);
+            stoneMesh.castShadow = true;
+            stoneMesh.receiveShadow = true;
+            headParts.add(stoneMesh);
+
+            const mergedDark = mergeGeometries(darkGeos);
+            const darkMesh = new THREE.Mesh(mergedDark, darkStoneMat);
+            darkMesh.castShadow = true;
+            darkMesh.receiveShadow = true;
+            headParts.add(darkMesh);
+
+            group.add(headParts);
+            headParts.position.y = 1.15;
+            group.userData.eyes = eyes;
+            group.userData.flickerSeed = flickerSeed;
+            group.userData.glowTexture = glowTexture;
+            group.userData.browLeft = browLeft;
+            group.userData.browRight = browRight;
+            group.userData.jaw = jawGroup;
+            group.userData.browRestY = 0.24;
+            group.userData.jawRestY = -0.50;
+            group.userData.eyeLights = eyeLights;
+            return group;
+        }
+
+        // Expression animation — as the snake head gets closer to the obstacle,
+        // the brow lobes rise off the face and tilt so the inner ends sit higher
+        // than the outer ends (surprised, not angry), and the heavy jaw drops
+        // straight down, like the moai is noticing it. `distance` is
+        // snakeHead-to-obstacle; a full expression kicks in at close range and
+        // eases back to neutral far away.
+        function updateHeadExpression(obs, distance) {
+            const u = obs.userData;
+            if (!u.browLeft || !u.browRight || !u.jaw) return;
+            const t = Math.max(0, Math.min(1, (10.0 - distance) / (10.0 - 4.0)));
+            const e = t * t * (3 - 2 * t); // smoothstep
+            const raise = e * 0.18;
+            const tilt = e * 0.40; // radians; inner ends rise, outer ends dip
+            u.browLeft.position.y = u.browRestY + raise;
+            u.browLeft.rotation.z = tilt;
+            u.browRight.position.y = u.browRestY + raise;
+            u.browRight.rotation.z = -tilt;
+            u.jaw.position.y = u.jawRestY - e * 0.28;
+        }
+
+        // Head turning — steer the moai to face the snake while it's within the
+        // detection radius. The head keeps its surface-normal up and only yaws
+        // around it, so it stays planted on the planet. Once the snake leaves
+        // the radius the head freezes at whatever orientation it reached (it
+        // never returns to its spawn orientation); the jaw/brow expression is
+        // unaffected.
+        const HEAD_DETECT_RANGE = 10.0;
+
+        function trackHeadTowardSnake(obs, snakePos, deltaTime) {
+            const normal = _trackNormal;
+            normal.copy(obs.position).normalize();
+            const dirToSnake = _trackDir;
+            dirToSnake.copy(snakePos).sub(obs.position);
+            const tangent = _trackTangent;
+            tangent.copy(dirToSnake).addScaledVector(normal, -dirToSnake.dot(normal));
+            if (tangent.lengthSq() < 1e-4) return; // snake nearly along the surface normal
+            tangent.normalize();
+            const right = _trackRight;
+            right.crossVectors(normal, tangent).normalize();
+            const forward = _trackForward;
+            forward.crossVectors(right, normal).normalize();
+            _m1.makeBasis(right, normal, forward);
+            _q1.setFromRotationMatrix(_m1);
+            obs.quaternion.slerp(_q1, 1 - Math.exp(-6 * deltaTime));
+        }
+
+        function spawnObstacle() {
+            const obs = createMoaiHead();
+
+            const scaleFactor = 0.55 + Math.random() * 0.45;
             obs.scale.setScalar(scaleFactor);
 
-            geometry.computeBoundingSphere();
-            obs.userData.hitRadius = geometry.boundingSphere.radius * scaleFactor;
+            obs.userData.hitRadius = 1.15 * scaleFactor;
 
             let validSpawn = false, attempts = 0, startPos = snakePositions[0];
             while (!validSpawn && attempts < 50) {
                 attempts++;
                 const pot = randomPointOnSphere(RADIUS);
-                if (pot.distanceTo(startPos) > 5.0) { 
-                    validSpawn = true; 
-                    obs.position.copy(pot); 
+                if (pot.distanceTo(startPos) > 5.0) {
+                    validSpawn = true;
+                    const normal = pot.clone().normalize();
+                    obs.position.copy(pot).addScaledVector(normal, -0.35 * scaleFactor);
+                    obs.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
+                    obs.rotateY(Math.random() * Math.PI * 2);
                 }
             }
-            if (validSpawn) { scene.add(obs); obstacles.push(obs); }
-        }
-		
-        function updateEmbers(currentTime) {
-            if (visualSnakePositions.length <= 1 || !emberSystem.mesh) return;
-
-            const { maxParticles, startPositions, velocities, startTimes, maxLives, baseColors, active, mesh } = emberSystem;
-            const timeSec = currentTime * 0.001;
-
-            for (let i = 1; i < visualSnakePositions.length; i++) {
-                if (Math.random() < 0.5) { 
-                    // Use the ring buffer: pick the next index and wrap around if we hit the end
-                    let s = emberNextIndex;
-                    emberNextIndex = (emberNextIndex + 1) % maxParticles;
-
-                    active[s] = 1;
-                    const pos = visualSnakePositions[i];
-                    _surfaceNormal.copy(pos).normalize();
-                    _sideDir.crossVectors(moveDir, _surfaceNormal).normalize();
-                    const sideSpread = (Math.random() - 0.5) * 1.2;
-
-                    startPositions[s * 3] = pos.x;
-                    startPositions[s * 3 + 1] = pos.y;
-                    startPositions[s * 3 + 2] = pos.z;
-
-                    velocities[s * 3] = (moveDir.x * -0.3) + (_sideDir.x * sideSpread);
-                    velocities[s * 3 + 1] = (moveDir.y * -0.3) + (_sideDir.y * sideSpread);
-                    velocities[s * 3 + 2] = (moveDir.z * -0.3) + (_sideDir.z * sideSpread);
-
-                    startTimes[s] = timeSec;
-                    maxLives[s] = 0.4 + Math.random() * 0.6;
-                    const isOrange = Math.random() > 0.5;
-                    baseColors[s * 3] = isOrange ? 1.0 : 0.0;
-                    baseColors[s * 3 + 1] = isOrange ? 0.6 : 0.8;
-                    baseColors[s * 3 + 2] = isOrange ? 0.0 : 1.0;
-                }
+            if (validSpawn) {
+                scene.add(obs);
+                obstacles.push(obs);
             }
-
-            for (let s = 0; s < maxParticles; s++) {
-                if (active[s] === 1) {
-                    if (timeSec - startTimes[s] > maxLives[s]) {
-                        active[s] = 0;
-                    }
-                }
-            }
-
-            mesh.geometry.attributes.aStartPos.needsUpdate = true;
-            mesh.geometry.attributes.aVelocity.needsUpdate = true;
-            mesh.geometry.attributes.aStartTime.needsUpdate = true;
-            mesh.geometry.attributes.aMaxLife.needsUpdate = true;
-            mesh.geometry.attributes.aColor.needsUpdate = true;
-            mesh.material.uniforms.uTime.value = timeSec;
         }
 
         function updateFoodExplosions(currentTime) {
@@ -1118,11 +1606,8 @@ function spawnFood(index) {
                 mesh.material.uniforms.uHeadPos.value.copy(snakeHead.position);
             }
 
-            mesh.geometry.attributes.aStartPos.needsUpdate = true;
-            mesh.geometry.attributes.aVelocity.needsUpdate = true;
-            mesh.geometry.attributes.aStartTime.needsUpdate = true;
-            mesh.geometry.attributes.aMaxLife.needsUpdate = true;
-            mesh.geometry.attributes.aColor.needsUpdate = true;
+            // Attributes are only re-uploaded when explodeFood() spawns particles;
+            // expiry is handled CPU-side and the shader discards dead particles.
             mesh.material.uniforms.uTime.value = timeSec;
         }
 
@@ -1168,39 +1653,55 @@ function spawnFood(index) {
         }
 
         function updateSmoke(time = 0) {
-            if (smokeSystem.sprites.length === 0) return;
+            if (!smokeSystem.mesh) return;
+            _camDir.copy(camera.position).normalize();
             const boundaryLimit = RADIUS - 2.0;
             const boundaryLimitSq = boundaryLimit * boundaryLimit;
+            const pos = smokeSystem.positions;
+            const alphas = smokeSystem.alphas;
 
             for (let i = 0; i < smokeSystem.maxParticles; i++) {
-                if (smokeSystem.active[i] === 0) continue;
-                const sprite = smokeSystem.sprites[i];
+                if (smokeSystem.active[i] === 0) { alphas[i] = 0; continue; }
                 const vel = smokeSystem.velocities[i];
-                const wobble = Math.sin(time * 0.001 + sprite.position.y) * 0.005;
+                const i3 = i * 3;
+                const wobble = Math.sin(time * 0.001 + pos[i3 + 1]) * 0.005;
 
-                sprite.position.x += vel.x + wobble;
-                sprite.position.y += vel.y;
-                sprite.position.z += vel.z;
+                pos[i3] += vel.x + wobble;
+                pos[i3 + 1] += vel.y;
+                pos[i3 + 2] += vel.z;
 
                 smokeSystem.lives[i] += (0.02 * 60) * deltaTime;
                 if (smokeSystem.lives[i] > smokeSystem.maxLives[i]) {
                     respawnSmoke(i);
-                    continue;
                 }
 
-                const distSq = sprite.position.lengthSq();
+                const distSq = pos[i3] * pos[i3] + pos[i3 + 1] * pos[i3 + 1] + pos[i3 + 2] * pos[i3 + 2];
                 if (distSq > boundaryLimitSq) {
-                    const normal = sprite.position.clone().normalize();
+                    const normal = _smokeVec;
+                    normal.set(pos[i3], pos[i3 + 1], pos[i3 + 2]).normalize();
                     const dot = vel.x * normal.x + vel.y * normal.y + vel.z * normal.z;
                     if (dot > 0) {
                         vel.x -= 2 * dot * normal.x;
                         vel.y -= 2 * dot * normal.y;
                         vel.z -= 2 * dot * normal.z;
                         vel.multiplyScalar(0.5);
-                        sprite.position.copy(normal.clone().multiplyScalar(boundaryLimit));
+                        pos[i3] = normal.x * boundaryLimit;
+                        pos[i3 + 1] = normal.y * boundaryLimit;
+                        pos[i3 + 2] = normal.z * boundaryLimit;
                     }
                 }
+
+                // Hemisphere fade: dense on the camera side, gone on the far side
+                const dot = pos[i3] * _camDir.x + pos[i3 + 1] * _camDir.y + pos[i3 + 2] * _camDir.z;
+                let t = (dot + 0.2) / 0.6;
+                t = t < 0 ? 0 : t > 1 ? 1 : t;
+                alphas[i] = t * t * (3 - 2 * t);
             }
+
+            smokeSystem.mesh.geometry.attributes.position.needsUpdate = true;
+            smokeSystem.mesh.geometry.attributes.aSize.needsUpdate = true;
+            smokeSystem.mesh.geometry.attributes.aAlpha.needsUpdate = true;
+            smokeSystem.mesh.material.uniforms.uScale.value = window.innerHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
         }
 		
         function createVoid() {
@@ -1279,7 +1780,12 @@ function spawnFood(index) {
             });
 
             const mesh = new THREE.Mesh(voidGeo, voidMat);
-            mesh.scale.setScalar(1.5); 
+            mesh.scale.setScalar(1.5);
+
+            // Void light — an eerie cyan glow as it hunts
+            const voidLight = new THREE.PointLight(0x66e0ff, 4.0, 8.0);
+            mesh.add(voidLight);
+
             scene.add(mesh);
             return mesh;
         }
@@ -1315,19 +1821,20 @@ function spawnFood(index) {
                 // --- WANDER MODE (Calm) ---
                 voidEntity.wanderTimer -= deltaTime;
                 if (voidEntity.wanderTimer <= 0) {
-                    voidEntity.targetPos.copy(randomPointOnSphere(RADIUS));
+                    randomPointOnSphere(RADIUS, voidEntity.targetPos);
                     voidEntity.wanderTimer = 5 + Math.random() * 5; 
                 }
             }
 
             // 3. Movement Execution
-            const dir = new THREE.Vector3().subVectors(voidEntity.targetPos, voidEntity.position).normalize();
-            voidEntity.position.addScaledVector(dir, currentSpeed);
+            _v2.subVectors(voidEntity.targetPos, voidEntity.position).normalize();
+            voidEntity.position.addScaledVector(_v2, currentSpeed);
 
             // Keep it locked to the sphere surface
             voidEntity.position.normalize().multiplyScalar(RADIUS);
             voidEntity.mesh.position.copy(voidEntity.position);
-            voidEntity.mesh.lookAt(voidEntity.position.clone().multiplyScalar(2));
+            _v3.copy(voidEntity.position).multiplyScalar(2);
+            voidEntity.mesh.lookAt(_v3);
 
             // 4. Food Consumption Logic
             for (let i = 0; i < foods.length; i++) {
@@ -1353,10 +1860,16 @@ function spawnFood(index) {
             }
         }		
 
-        function initGame() {
-            if (!emberSystem.mesh) setupEmberSystem();
+        async function initGame(onProgress) {
+            const chunked = !!onProgress;
+            const report = async (pct) => {
+                onProgress(pct);
+                await new Promise(r => setTimeout(r, 0));
+            };
+
             if (!foodExplosionSystem.mesh) setupFoodExplosionSystem();
-            if (smokeSystem.sprites.length === 0) setupSmokeSystem();
+            if (!smokeSystem.mesh) setupSmokeSystem();
+            if (chunked) await report(5);
 
             if (snakeHead) {
                 snakeHead.traverse(child => {
@@ -1369,28 +1882,33 @@ function spawnFood(index) {
                 scene.remove(snakeHead);
                 snakeHead = null;
             }
-            if (snakeBodyCores) {
-                scene.remove(snakeBodyCores);
-                snakeBodyCores.geometry.dispose();
-                snakeBodyCores.material.dispose();
-                snakeBodyCores = null;
-            }
-            if (snakeBodyGlows) {
-                scene.remove(snakeBodyGlows);
-                snakeBodyGlows.geometry.dispose();
-                snakeBodyGlows.material.dispose();
-                snakeBodyGlows = null;
+            if (trailGroup) {
+                scene.remove(trailGroup);
+                trailRibbon.geometry.dispose();
+                trailRibbon.material.dispose();
+                trailDust.geometry.dispose();
+                trailDust.material.dispose();
+                trailGroup = null;
+                trailRibbon = null;
+                trailDust = null;
             }
 
             obstacles.forEach(o => {
-                if (o.geometry) o.geometry.dispose();
-                if (o.material) o.material.dispose();
                 scene.remove(o);
+                o.traverse(child => {
+                    if (child.geometry) child.geometry.dispose();
+                    const mats = Array.isArray(child.material) ? child.material : [child.material];
+                    mats.forEach(mat => {
+                        if (!mat) return;
+                        if (mat.map) mat.map.dispose();
+                        mat.dispose();
+                    });
+                });
+                if (o.userData.glowTexture) o.userData.glowTexture.dispose();
             });
             obstacles = [];
+            if (chunked) await report(18);
 
-            emberSystem.active.fill(0);
-            emberNextIndex = 0; // Reset the ring buffer pointer
             foodExplosionSystem.active.fill(0);
             foodExplosionSystem.baseColors.fill(0);
 
@@ -1403,26 +1921,30 @@ function spawnFood(index) {
             lastStepTime = performance.now();
             document.getElementById('score').innerText = "0";
             document.getElementById('game-over').style.display = 'none';
+            if (chunked) await report(28);
 
             snakeHead = createHead();
             scene.add(snakeHead);
+            if (chunked) await report(42);
 
-            snakeBodyCores = new THREE.InstancedMesh(segmentCoreGeo, segmentCoreMat, MAX_SNAKE_LENGTH);
-            snakeBodyGlows = new THREE.InstancedMesh(segmentGlowGeo, segmentGlowMat, MAX_SNAKE_LENGTH);
+            trailGroup = createTrail();
+            trailRibbon = trailGroup.userData.ribbon;
+            trailDust = trailGroup.userData.dust;
+            scene.add(trailGroup);
+            if (chunked) await report(52);
 
-            snakeBodyCores.count = 0;
-            snakeBodyGlows.count = 0;
-
-            scene.add(snakeBodyCores);
-            scene.add(snakeBodyGlows);
-
-            for(let i=0; i<30; i++) spawnObstacle();
+            for(let i=0; i<30; i++) {
+                spawnObstacle();
+                if (chunked && i % 5 === 4) await report(52 + Math.round(((i + 1) / 30) * 20));
+            }
+            if (chunked) await report(72);
             foods.forEach(f => scene.remove(f.mesh));
             // Clean up and respawn the Void
             if (voidEntity.mesh) scene.remove(voidEntity.mesh);
             voidEntity.mesh = createVoid();
             voidEntity.position.copy(randomPointOnSphere(RADIUS));
             voidEntity.targetPos.copy(randomPointOnSphere(RADIUS));			
+            if (chunked) await report(82);
             foods = [];
             for(let i=0; i<2; i++) {
                 const canvasF = document.createElement('canvas');
@@ -1448,7 +1970,9 @@ function spawnFood(index) {
                 }
                 foods.push({ position: new THREE.Vector3(), mesh: group, particles: itemParticles });
             }
+            if (chunked) await report(92);
             for(let i=0; i<2; i++) spawnFood(i);
+            if (chunked) await report(96);
         }
 
 window.addEventListener('keydown', (e) => {
@@ -1602,9 +2126,6 @@ document.addEventListener('visibilitychange', () => {
             }
             snakePositions.unshift(newPos.clone());
 
-            const bodyCount = Math.max(0, snakePositions.length - 1);
-            snakeBodyCores.count = bodyCount;
-            snakeBodyGlows.count = bodyCount;
         }
 
         function endGame() {
@@ -1626,7 +2147,6 @@ function animate(currentTime) {
 
     if (!isGameOver) {
         if (!isPaused) {
-            updateEmbers(currentTime);
             updateFoodExplosions(currentTime);
             updateSmoke(currentTime);
             updateVortex(currentTime);
@@ -1652,8 +2172,10 @@ function animate(currentTime) {
 
                 const dist = visualSnakePositions[i].distanceTo(visualSnakePositions[i-1]);
                 if (dist < 0.25) { 
-                    const direction = new THREE.Vector3().subVectors(visualSnakePositions[i], visualSnakePositions[i-1]).normalize();
-                    if (direction.length() === 0) direction.copy(moveDir);
+                    const direction = _v2;
+                    direction.subVectors(visualSnakePositions[i], visualSnakePositions[i-1]);
+                    if (direction.lengthSq() < 1e-12) direction.copy(moveDir);
+                    else direction.normalize();
                     visualSnakePositions[i].copy(visualSnakePositions[i-1]).add(direction.multiplyScalar(0.25));
                 }
             }
@@ -1673,39 +2195,26 @@ function animate(currentTime) {
                     }
                     snakeHead.up.copy(headPos).normalize();
 
-                    // ADD THE NEW LINES HERE:
-                    snakeHead.children.forEach((child, i) => {
-                        child.rotation.x += 0.01 * (i + 1);
-                        child.rotation.y += 0.015 * (i + 1);
-                        child.rotation.z += 0.02 * (i + 1);
-                    });
-                }
-
-                const time = currentTime * 0.005;
-                for (let i = 1; i < snakePositions.length; i++) {
-                    const pos = visualSnakePositions[i];
-                    const instanceIdx = i - 1;
-
-                    const pulse = 1.0 + Math.sin(time + i) * 0.05;
-
-                    _tempObject.position.copy(pos);
-
-                    if (i < visualSnakePositions.length - 1) {
-                        _tempObject.lookAt(visualSnakePositions[i + 1]);
+                    // Plasma head: animate the shader time and flicker the light.
+                    // The churning surface and shell shimmer are time-based, so the
+                    // old per-child tumble is no longer needed for it.
+                    if (snakeHead.userData.isPlasma) {
+                        const t = currentTime * 0.001;
+                        snakeHead.userData.coreMaterial.uniforms.uTime.value = t;
+                        snakeHead.userData.shellMaterial.uniforms.uTime.value = t;
+                        const flicker = 0.82 + 0.28 * (Math.sin(t * 9.0) * 0.55 + Math.sin(t * 23.0 + 1.7) * 0.45);
+                        snakeHead.userData.flickerLight.intensity = 150 * flicker;
                     } else {
-                        _tempObject.lookAt(_v1.copy(pos).add(moveDir));
+                        snakeHead.children.forEach((child, i) => {
+                            child.rotation.x += 0.01 * (i + 1);
+                            child.rotation.y += 0.015 * (i + 1);
+                            child.rotation.z += 0.02 * (i + 1);
+                        });
                     }
-
-                    _tempObject.scale.set(pulse, pulse, pulse);
-                    _tempObject.updateMatrix();
-
-                    _dummyMatrix.copy(_tempObject.matrix);
-
-                    snakeBodyCores.setMatrixAt(instanceIdx, _dummyMatrix);
-                    snakeBodyGlows.setMatrixAt(instanceIdx, _dummyMatrix);
                 }
-                snakeBodyCores.instanceMatrix.needsUpdate = true;
-                snakeBodyGlows.instanceMatrix.needsUpdate = true;
+
+                updateTrail(currentTime * 0.001);
+                updateDust(currentTime * 0.001);
 
                 const headLerpAlpha = 1 - Math.exp(-1.5 * deltaTime);
                 visualHeadPos.lerp(snakeHead.position, headLerpAlpha);
@@ -1731,8 +2240,8 @@ function animate(currentTime) {
                 camera.up.copy(currentCameraUp);
                 camera.lookAt(visualHeadPos);
 
-                _v2.copy(visualHeadPos).multiplyScalar(2);
-                mainLight.position.copy(_v2);
+                // (mainLight removed — no overhead light)
+
             }
         } 
     }
@@ -1767,6 +2276,49 @@ function animate(currentTime) {
         });
     });
 
+
+    const moaiTime = performance.now() * 0.001;
+    for (let i = 0; i < obstacles.length; i++) {
+        const obs = obstacles[i];
+        const eyes = obs.userData.eyes;
+        if (!eyes) continue;
+        const t = moaiTime * 2.1 + obs.userData.flickerSeed;
+        const pulse = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t)) * (0.75 + 0.25 * Math.sin(t * 2.7 + i));
+        for (const e of eyes) {
+            e.haloMat.opacity = 0.40 + 0.50 * pulse;
+            e.halo.scale.set(0.42 + 0.42 * pulse, 0.42 + 0.42 * pulse, 1);
+        }
+        if (eyes.length > 0) eyes[0].eyeMat.opacity = 0.65 + 0.35 * pulse;
+        if (snakeHead) {
+            const dist = snakeHead.position.distanceTo(obs.position);
+            updateHeadExpression(obs, dist);
+            // Turn to face the snake every time it comes within the detection
+            // radius. Out of range the head holds its current orientation — it
+            // never returns to its spawn orientation.
+            if (dist < HEAD_DETECT_RANGE) {
+                trackHeadTowardSnake(obs, snakeHead.position, deltaTime);
+            }
+        }
+    }
+
+    // Frustum-cull the eye lights so off-screen heads don't pay the per-fragment light cost.
+    // Sparse updates (every 15 frames) + a generous margin sphere to avoid shader recompile thrash.
+    frameCounter++;
+    if (frameCounter % 15 === 0) {
+        camera.updateMatrixWorld();
+        _projScreenMatrix.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        _frustum.setFromProjectionMatrix(_projScreenMatrix);
+        for (const obs of obstacles) {
+            const lights = obs.userData.eyeLights;
+            if (!lights) continue;
+            _cullSphere.set(obs.position, 2.5 * obs.scale.x + 1.0);
+            const inView = _frustum.intersectsSphere(_cullSphere);
+            if (lights[0].visible !== inView) {
+                lights[0].visible = inView;
+                lights[1].visible = inView;
+            }
+        }
+    }
     composer.render();
 }
 
@@ -1780,8 +2332,8 @@ function animate(currentTime) {
                 camera.aspect = w / h;
                 camera.updateProjectionMatrix();
                 renderer.setSize(w, h);
-                composer.setSize(w, h);
-                renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+                composer.setSize(w, h); // composer.setSize re-applies bloom pass size consistently
+                renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
 
                 // 2. Force the body to stay glued to the new dimensions
                 document.body.style.width = w + 'px';
@@ -1813,11 +2365,11 @@ function animate(currentTime) {
         });
 
         window.startGame = function() {
+            if (!gameReady) return;
             document.getElementById('start-screen').style.display = 'none';
             document.getElementById('guide-left').style.display = 'block';
             document.getElementById('guide-right').style.display = 'block';
 			gameStarted = true;
-            initGame();
             requestAnimationFrame(animate);
         };
 		
@@ -1827,6 +2379,29 @@ window.restartGame = function() {
 
     initGame();
 };
+
+        async function prepareGame() {
+            const button = document.getElementById('start-button');
+            const progressEl = document.getElementById('load-progress');
+            const setProgress = (pct) => { progressEl.textContent = `Compacting Fate... Please hold. (${pct}%)`; };
+
+            button.disabled = true;
+            progressEl.style.display = 'block';
+            setProgress(0);
+
+            await initGame((pct) => setProgress(pct));
+
+            setProgress(96);
+            composer.render(); // compile every shader once, behind the start screen
+            setProgress(100);
+            await new Promise(r => setTimeout(r, 120)); // let the 100% paint
+
+            progressEl.style.display = 'none';
+            button.disabled = false;
+            gameReady = true;
+        }
+
+        prepareGame();
 		
         window.addEventListener('blur', () => {
             currentMoveInterval = BASE_MOVE_INTERVAL;
