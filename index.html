@@ -323,6 +323,7 @@
 
         // Frustum-culling scratch objects for the eye-light visibility toggles
         let frameCounter = 0;
+        let obstacleFrame = 0;
         const _frustum = new THREE.Frustum();
         const _projScreenMatrix = new THREE.Matrix4();
         const _cullSphere = new THREE.Sphere();
@@ -360,6 +361,37 @@
             lives: [],               
             maxLives: [],            
             active: []               
+        };
+        // Boat-wake: short-lived expanding rings at the bow + a fading foam
+        // trail behind Kevin. Both fade out, so it reads as a recent record
+        // of where he has been, not a permanent trail. On top of that sits a
+        // sparse, slow-fading "memory" trail: a few dim particles left along
+        // his path that linger for a few seconds, then fade away. It gives a
+        // record of where Kevin has been without ever building up a permanent
+        // trail, and it is hard-capped so it can never clutter the scene.
+        let wakeSystem = {
+            rings: [],
+            foam: {
+                mesh: null,
+                positions: null,
+                sizes: null,
+                alphas: null,
+                velocities: [],
+                lives: [],
+                maxLives: [],
+                active: null,
+                maxParticles: 150
+            },
+            memory: {
+                mesh: null,
+                positions: null,
+                sizes: null,
+                alphas: null,
+                lives: [],
+                maxLives: [],
+                active: null,
+                maxParticles: 32
+            }
         };
         let visualHeadPos = new THREE.Vector3(RADIUS, 0, 0);
         let visualSnakePositions = []; 
@@ -415,6 +447,9 @@ let deltaTime = 0;
         renderer.setSize(window.innerWidth, window.innerHeight);
         // No light casts shadows (the overhead light was removed) — the shadow map is dead weight
         renderer.shadowMap.enabled = false;
+        // Accumulate renderer.info across all composer passes per frame (default autoReset
+        // would only reflect the last pass). We reset it once per frame in animate().
+        renderer.info.autoReset = false;
         document.body.appendChild(renderer.domElement);
 
         const composer = new EffectComposer(renderer);
@@ -424,9 +459,11 @@ let deltaTime = 0;
         // Note: UnrealBloomPass halves its internal targets internally (setSize(w, h)
         // creates targets at w/2, h/2), so the bloom is already effectively half-res.
         // The composer's addPass/setSize re-applies this on resize, keeping it consistent.
+        // Strength reduced 25% (0.75 → 0.5625) as a first perf pass — it dims the glow
+        // without touching the pass's GPU cost (mip count/resolution).
         const bloomPass = new UnrealBloomPass(
             new THREE.Vector2(window.innerWidth, window.innerHeight),
-            0.75,
+            0.5625,
             0.4,
             2.0
         );
@@ -852,6 +889,245 @@ for(let i = 0; i < 2; i++) {
                 smokeSystem.maxLives.push(0);
                 smokeSystem.active.push(0);
                 respawnSmoke(i);
+            }
+        }
+
+        function buildWakeGeometry() {
+            // A turbulent "V" wake: two ribbon arms trailing behind Kevin,
+            // opening outward. Bow sits at the origin (local +Y is forward,
+            // +X is the right arm); the arms extend backward (-Y) and widen
+            // (±X). The vertex shader displaces the ribbon with noise for
+            // turbulence.
+            const N = 16;           // segments per arm
+            const DEPTH = 1.5;      // how far back the arms extend
+            const SPREAD = 1.0;     // how far sideways the arms widen
+            const HALF_W = 0.11;    // ribbon half-width
+            const L = Math.sqrt(SPREAD * SPREAD + DEPTH * DEPTH);
+            const positions = [];
+            const ts = [];
+            const sides = [];
+            const indices = [];
+            for (const s of [-1, 1]) {
+                const base = positions.length / 3;
+                for (let i = 0; i <= N; i++) {
+                    const t = i / N;
+                    const cx = s * SPREAD * t;
+                    const cy = -DEPTH * t;
+                    // in-plane perpendicular to the arm direction
+                    const px = DEPTH / L;
+                    const py = s * SPREAD / L;
+                    // taper the ribbon to a point at the bow so the V starts softly
+                    const halfW = HALF_W * Math.min(t * 4, 1);
+                    positions.push(cx - px * halfW, cy - py * halfW, 0);
+                    positions.push(cx + px * halfW, cy + py * halfW, 0);
+                    ts.push(t, t);
+                    sides.push(-1, 1);
+                }
+                for (let i = 0; i < N; i++) {
+                    const a0 = base + i * 2;
+                    indices.push(a0, a0 + 2, a0 + 3, a0, a0 + 3, a0 + 1);
+                }
+            }
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(positions), 3));
+            geo.setAttribute('aT', new THREE.BufferAttribute(new Float32Array(ts), 1));
+            geo.setAttribute('aSide', new THREE.BufferAttribute(new Float32Array(sides), 1));
+            geo.setIndex(indices);
+            return geo;
+        }
+
+        function setupWakeSystem() {
+            // Pool of wake "V" ribbons (one shared geometry, per-ring material
+            // so each can fade and shimmer on its own).
+            const ringGeo = buildWakeGeometry();
+            for (let i = 0; i < 24; i++) {
+                const mat = new THREE.ShaderMaterial({
+                    uniforms: {
+                        uColor: { value: new THREE.Color(0x88eeff) },
+                        uOpacity: { value: 0 },
+                        uPhase: { value: 0 },
+                        uTime: { value: 0 }
+                    },
+                    vertexShader: NOISE_GLSL + `
+                        attribute float aT;
+                        attribute float aSide;
+                        uniform float uPhase;
+                        uniform float uTime;
+                        varying float vT;
+                        varying float vNoise;
+                        varying float vSide;
+                        void main() {
+                            vec3 pos = position;
+                            // Hug the sphere: pull the ribbon down toward the
+                            // surface as it extends from the bow (RADIUS = 10).
+                            float meshScale = length(modelMatrix[0].xyz);
+                            float dist = length(position.xy);
+                            pos.z -= meshScale * dist * dist / 20.0;
+                            float wiggle = noise3(vec3(position.y * 2.0, uPhase, uTime * 1.3)) - 0.5;
+                            pos.x += wiggle * 0.6 * aT;
+                            float drift = noise3(vec3(position.x * 2.5, uPhase * 1.7, uTime * 1.0)) - 0.5;
+                            pos.y += drift * 0.4 * aT;
+                            vT = aT;
+                            vSide = aSide;
+                            vNoise = noise3(vec3(position.y * 4.0, uPhase * 0.7, uTime * 2.0));
+                            gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+                        }
+                    `,
+                    fragmentShader: `
+                        uniform vec3 uColor;
+                        uniform float uOpacity;
+                        varying float vT;
+                        varying float vNoise;
+                        varying float vSide;
+                        void main() {
+                            float fade = 1.0 - vT;
+                            float flicker = 0.7 + 0.3 * vNoise;
+                            // Fade in from the bow so the V starts softly
+                            float bowFade = smoothstep(0.0, 0.18, vT);
+                            // Fade toward the ribbon sides so the arms have soft edges
+                            float sideFade = cos(vSide * 1.5708);
+                            float a = uOpacity * fade * fade * flicker * bowFade * sideFade;
+                            gl_FragColor = vec4(uColor, a);
+                        }
+                    `,
+                    transparent: true,
+                    side: THREE.DoubleSide,
+                    blending: THREE.AdditiveBlending,
+                    depthWrite: false
+                });
+                const mesh = new THREE.Mesh(ringGeo, mat);
+                mesh.visible = false;
+                scene.add(mesh);
+                wakeSystem.rings.push({
+                    mesh, material: mat,
+                    age: 0, life: 1.2,
+                    active: false,
+                    normal: new THREE.Vector3()
+                });
+            }
+
+            // Foam trail: short-lived particles that fade out.
+            const max = wakeSystem.foam.maxParticles;
+            wakeSystem.foam.positions = new Float32Array(max * 3);
+            wakeSystem.foam.sizes = new Float32Array(max);
+            wakeSystem.foam.alphas = new Float32Array(max);
+            wakeSystem.foam.active = new Uint8Array(max);
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(wakeSystem.foam.positions, 3).setUsage(THREE.DynamicDrawUsage));
+            geo.setAttribute('aSize', new THREE.BufferAttribute(wakeSystem.foam.sizes, 1).setUsage(THREE.DynamicDrawUsage));
+            geo.setAttribute('aAlpha', new THREE.BufferAttribute(wakeSystem.foam.alphas, 1).setUsage(THREE.DynamicDrawUsage));
+
+            const canvas = document.createElement('canvas');
+            canvas.width = 64; canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+            grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
+            grad.addColorStop(0.4, 'rgba(255, 255, 255, 0.5)');
+            grad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 64, 64);
+            const tex = new THREE.CanvasTexture(canvas);
+
+            const foamMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uColor: { value: new THREE.Color(0xccf0ff) },
+                    uTexture: { value: tex },
+                    uScale: { value: 1 }
+                },
+                vertexShader: `
+                    attribute float aSize;
+                    attribute float aAlpha;
+                    varying float vAlpha;
+                    uniform float uScale;
+                    void main() {
+                        vAlpha = aAlpha;
+                        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                        gl_PointSize = min(aSize * uScale / -mvPosition.z, 1024.0);
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    uniform vec3 uColor;
+                    uniform sampler2D uTexture;
+                    varying float vAlpha;
+                    void main() {
+                        vec4 tex = texture2D(uTexture, gl_PointCoord);
+                        gl_FragColor = vec4(uColor * tex.rgb, tex.a * vAlpha);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+
+            const pts = new THREE.Points(geo, foamMat);
+            pts.frustumCulled = false;
+            wakeSystem.foam.mesh = pts;
+            scene.add(pts);
+
+            for (let i = 0; i < max; i++) {
+                wakeSystem.foam.velocities.push(new THREE.Vector3());
+                wakeSystem.foam.lives.push(0);
+                wakeSystem.foam.maxLives.push(0);
+            }
+
+            // Memory trail: dim particles left along the path that linger a
+            // few seconds and fade out. Static (no drift), hard-capped, and
+            // dim so it reads as a record of where Kevin has been rather than
+            // a permanent trail.
+            const mem = wakeSystem.memory;
+            const memMax = mem.maxParticles;
+            mem.positions = new Float32Array(memMax * 3);
+            mem.sizes = new Float32Array(memMax);
+            mem.alphas = new Float32Array(memMax);
+            mem.active = new Uint8Array(memMax);
+
+            const memGeo = new THREE.BufferGeometry();
+            memGeo.setAttribute('position', new THREE.BufferAttribute(mem.positions, 3).setUsage(THREE.DynamicDrawUsage));
+            memGeo.setAttribute('aSize', new THREE.BufferAttribute(mem.sizes, 1).setUsage(THREE.DynamicDrawUsage));
+            memGeo.setAttribute('aAlpha', new THREE.BufferAttribute(mem.alphas, 1).setUsage(THREE.DynamicDrawUsage));
+
+            const memMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    uColor: { value: new THREE.Color(0xccf0ff) },
+                    uTexture: { value: tex },
+                    uScale: { value: 1 }
+                },
+                vertexShader: `
+                    attribute float aSize;
+                    attribute float aAlpha;
+                    varying float vAlpha;
+                    uniform float uScale;
+                    void main() {
+                        vAlpha = aAlpha;
+                        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                        gl_PointSize = min(aSize * uScale / -mvPosition.z, 1024.0);
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    uniform vec3 uColor;
+                    uniform sampler2D uTexture;
+                    varying float vAlpha;
+                    void main() {
+                        vec4 tex = texture2D(uTexture, gl_PointCoord);
+                        gl_FragColor = vec4(uColor * tex.rgb, tex.a * vAlpha);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+
+            const memPts = new THREE.Points(memGeo, memMat);
+            memPts.frustumCulled = false;
+            mem.mesh = memPts;
+            scene.add(memPts);
+
+            for (let i = 0; i < memMax; i++) {
+                mem.lives.push(0);
+                mem.maxLives.push(0);
             }
         }
 
@@ -1579,11 +1855,19 @@ function spawnFood(index) {
                 attempts++;
                 const pot = randomPointOnSphere(RADIUS);
                 if (pot.distanceTo(startPos) > 5.0) {
-                    validSpawn = true;
-                    const normal = pot.clone().normalize();
-                    obs.position.copy(pot).addScaledVector(normal, -0.35 * scaleFactor);
-                    obs.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
-                    obs.rotateY(Math.random() * Math.PI * 2);
+                    // Keep the new obstacle at least 5.0 from every existing
+                    // obstacle (same distance they spawn from Kevin on start).
+                    let tooClose = false;
+                    for (const other of obstacles) {
+                        if (pot.distanceTo(other.position) < 5.0) { tooClose = true; break; }
+                    }
+                    if (!tooClose) {
+                        validSpawn = true;
+                        const normal = pot.clone().normalize();
+                        obs.position.copy(pot).addScaledVector(normal, -0.35 * scaleFactor);
+                        obs.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), normal);
+                        obs.rotateY(Math.random() * Math.PI * 2);
+                    }
                 }
             }
             if (validSpawn) {
@@ -1702,6 +1986,163 @@ function spawnFood(index) {
             smokeSystem.mesh.geometry.attributes.aSize.needsUpdate = true;
             smokeSystem.mesh.geometry.attributes.aAlpha.needsUpdate = true;
             smokeSystem.mesh.material.uniforms.uScale.value = window.innerHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
+        }
+
+        function spawnWake(headPos) {
+            // An expanding "V" wake at the bow — reuse an inactive one, or the
+            // oldest. The V opens behind Kevin, aligned with his heading.
+            let ring = wakeSystem.rings.find(r => !r.active);
+            if (!ring) {
+                ring = wakeSystem.rings.reduce((a, b) => (a.age > b.age ? a : b));
+            }
+            const normal = headPos.clone().normalize();
+            // Heading: the direction Kevin is visually traveling (head minus
+            // neck). Fall back to the physics direction if it's degenerate.
+            let forward = null;
+            if (visualSnakePositions.length > 1) {
+                const f = visualSnakePositions[0].clone().sub(visualSnakePositions[1]);
+                f.projectOnPlane(normal);
+                if (f.lengthSq() > 1e-8) forward = f.normalize();
+            }
+            if (!forward) {
+                const f = moveDir.clone().projectOnPlane(normal);
+                if (f.lengthSq() > 1e-8) forward = f.normalize();
+            }
+            ring.normal.copy(normal);
+            ring.mesh.position.copy(headPos).addScaledVector(normal, 0.15);
+            if (forward) {
+                const side = new THREE.Vector3().crossVectors(forward, normal).normalize();
+                const basis = new THREE.Matrix4().makeBasis(side, forward, normal);
+                ring.mesh.quaternion.setFromRotationMatrix(basis);
+            } else {
+                ring.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), normal);
+            }
+            ring.age = 0;
+            ring.life = 1.2;
+            ring.active = true;
+            ring.mesh.visible = true;
+            ring.mesh.material.uniforms.uPhase.value = Math.random() * 100.0;
+            ring.mesh.material.uniforms.uTime.value = 0;
+            ring.mesh.material.uniforms.uOpacity.value = 0;
+
+            // Foam: a handful of particles that hug the surface and fade.
+            const foam = wakeSystem.foam;
+            const count = 6;
+            let spawned = 0;
+            for (let i = 0; i < foam.maxParticles && spawned < count; i++) {
+                if (foam.active[i] === 0) {
+                    foam.active[i] = 1;
+                    const i3 = i * 3;
+                    foam.positions[i3] = headPos.x + (Math.random() - 0.5) * 0.3;
+                    foam.positions[i3 + 1] = headPos.y + (Math.random() - 0.5) * 0.3;
+                    foam.positions[i3 + 2] = headPos.z + (Math.random() - 0.5) * 0.3;
+                    const tangent = new THREE.Vector3(
+                        (Math.random() - 0.5),
+                        (Math.random() - 0.5),
+                        (Math.random() - 0.5)
+                    ).projectOnPlane(normal).normalize();
+                    const speed = 0.3 + Math.random() * 0.5;
+                    foam.velocities[i].copy(tangent).multiplyScalar(speed);
+                    foam.sizes[i] = 0.5 + Math.random() * 0.7;
+                    foam.lives[i] = 0;
+                    foam.maxLives[i] = 1.3 + Math.random() * 0.6;
+                    foam.alphas[i] = 0.7;
+                    spawned++;
+                }
+            }
+
+            // Memory trail: one dim particle left at the bow. Reuse an
+            // inactive slot, or the oldest so the cap is never exceeded.
+            const mem = wakeSystem.memory;
+            if (mem.mesh) {
+                let slot = -1;
+                let oldestAge = -1;
+                for (let i = 0; i < mem.maxParticles; i++) {
+                    if (mem.active[i] === 0) { slot = i; break; }
+                    if (mem.lives[i] > oldestAge) { oldestAge = mem.lives[i]; slot = i; }
+                }
+                if (slot >= 0) {
+                    const i3 = slot * 3;
+                    mem.positions[i3] = headPos.x + normal.x * 0.12;
+                    mem.positions[i3 + 1] = headPos.y + normal.y * 0.12;
+                    mem.positions[i3 + 2] = headPos.z + normal.z * 0.12;
+                    mem.sizes[slot] = 0.38 + Math.random() * 0.18;
+                    mem.lives[slot] = 0;
+                    mem.maxLives[slot] = 3.0 + Math.random() * 1.5;
+                    mem.alphas[slot] = 0.16;
+                    mem.active[slot] = 1;
+                }
+            }
+        }
+
+        function updateWake(currentTime, dt) {
+            // Expanding rings — scale up and fade.
+            for (const ring of wakeSystem.rings) {
+                if (!ring.active) continue;
+                ring.age += dt;
+                if (ring.age >= ring.life) {
+                    ring.active = false;
+                    ring.mesh.visible = false;
+                    continue;
+                }
+                const t = ring.age / ring.life;
+                ring.mesh.scale.setScalar(0.3 + t * 1.9);
+                ring.material.uniforms.uOpacity.value = (1 - t) * (1 - t) * 0.55 * Math.min(t * 6, 1);
+                ring.material.uniforms.uTime.value = ring.age;
+            }
+
+            // Foam trail — drift, stay glued to the surface, fade.
+            const foam = wakeSystem.foam;
+            if (!foam.mesh) return;
+            const pos = foam.positions;
+            const alphas = foam.alphas;
+            for (let i = 0; i < foam.maxParticles; i++) {
+                if (foam.active[i] === 0) { alphas[i] = 0; continue; }
+                foam.lives[i] += dt;
+                if (foam.lives[i] >= foam.maxLives[i]) {
+                    foam.active[i] = 0;
+                    alphas[i] = 0;
+                    continue;
+                }
+                const i3 = i * 3;
+                const vel = foam.velocities[i];
+                pos[i3] += vel.x * dt;
+                pos[i3 + 1] += vel.y * dt;
+                pos[i3 + 2] += vel.z * dt;
+                const dist = Math.sqrt(pos[i3] * pos[i3] + pos[i3 + 1] * pos[i3 + 1] + pos[i3 + 2] * pos[i3 + 2]);
+                if (dist > 0.001) {
+                    const s = (RADIUS + 0.1) / dist;
+                    pos[i3] *= s;
+                    pos[i3 + 1] *= s;
+                    pos[i3 + 2] *= s;
+                }
+                const t = foam.lives[i] / foam.maxLives[i];
+                alphas[i] = (1 - t) * 0.7;
+            }
+            foam.mesh.geometry.attributes.position.needsUpdate = true;
+            foam.mesh.geometry.attributes.aAlpha.needsUpdate = true;
+            foam.mesh.material.uniforms.uScale.value = window.innerHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
+
+            // Memory trail — age and fade. Static, so no surface re-gluing
+            // is needed; only the alpha changes.
+            const mem = wakeSystem.memory;
+            if (mem.mesh) {
+                const memAlphas = mem.alphas;
+                for (let i = 0; i < mem.maxParticles; i++) {
+                    if (mem.active[i] === 0) { memAlphas[i] = 0; continue; }
+                    mem.lives[i] += dt;
+                    if (mem.lives[i] >= mem.maxLives[i]) {
+                        mem.active[i] = 0;
+                        memAlphas[i] = 0;
+                        continue;
+                    }
+                    const t = mem.lives[i] / mem.maxLives[i];
+                    memAlphas[i] = (1 - t) * 0.16;
+                }
+                mem.mesh.geometry.attributes.position.needsUpdate = true;
+                mem.mesh.geometry.attributes.aAlpha.needsUpdate = true;
+                mem.mesh.material.uniforms.uScale.value = window.innerHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
+            }
         }
 		
         function createVoid() {
@@ -1869,6 +2310,7 @@ function spawnFood(index) {
 
             if (!foodExplosionSystem.mesh) setupFoodExplosionSystem();
             if (!smokeSystem.mesh) setupSmokeSystem();
+            if (!wakeSystem.foam.mesh) setupWakeSystem();
             if (chunked) await report(5);
 
             if (snakeHead) {
@@ -1912,6 +2354,12 @@ function spawnFood(index) {
             foodExplosionSystem.active.fill(0);
             foodExplosionSystem.baseColors.fill(0);
 
+            wakeSystem.rings.forEach(r => { r.active = false; r.mesh.visible = false; });
+            if (wakeSystem.foam.active) wakeSystem.foam.active.fill(0);
+            if (wakeSystem.foam.alphas) wakeSystem.foam.alphas.fill(0);
+            if (wakeSystem.memory.active) wakeSystem.memory.active.fill(0);
+            if (wakeSystem.memory.alphas) wakeSystem.memory.alphas.fill(0);
+
             snakePositions = [new THREE.Vector3(RADIUS, 0, 0)];
             visualSnakePositions = [new THREE.Vector3(RADIUS, 0, 0)];
             score = 0; 
@@ -1933,9 +2381,9 @@ function spawnFood(index) {
             scene.add(trailGroup);
             if (chunked) await report(52);
 
-            for(let i=0; i<30; i++) {
+            for(let i=0; i<14; i++) {
                 spawnObstacle();
-                if (chunked && i % 5 === 4) await report(52 + Math.round(((i + 1) / 30) * 20));
+                if (chunked && i % 5 === 4) await report(52 + Math.round(((i + 1) / 14) * 20));
             }
             if (chunked) await report(72);
             foods.forEach(f => scene.remove(f.mesh));
@@ -2125,6 +2573,7 @@ document.addEventListener('visibilitychange', () => {
                 snakePositions.pop(); 
             }
             snakePositions.unshift(newPos.clone());
+            spawnWake(visualSnakePositions[0]);
 
         }
 
@@ -2137,6 +2586,7 @@ document.addEventListener('visibilitychange', () => {
         }
 
 function animate(currentTime) {
+    renderer.info.reset();
     if (!prevFrameTime) prevFrameTime = currentTime;
     deltaTime = (currentTime - prevFrameTime) / 1000;
     if (deltaTime > 0.1) deltaTime = 0.016;
@@ -2149,6 +2599,7 @@ function animate(currentTime) {
         if (!isPaused) {
             updateFoodExplosions(currentTime);
             updateSmoke(currentTime);
+            updateWake(currentTime, deltaTime);
             updateVortex(currentTime);
 			updateVoid(currentTime);
 
@@ -2277,26 +2728,32 @@ function animate(currentTime) {
     });
 
 
-    const moaiTime = performance.now() * 0.001;
-    for (let i = 0; i < obstacles.length; i++) {
-        const obs = obstacles[i];
-        const eyes = obs.userData.eyes;
-        if (!eyes) continue;
-        const t = moaiTime * 2.1 + obs.userData.flickerSeed;
-        const pulse = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t)) * (0.75 + 0.25 * Math.sin(t * 2.7 + i));
-        for (const e of eyes) {
-            e.haloMat.opacity = 0.40 + 0.50 * pulse;
-            e.halo.scale.set(0.42 + 0.42 * pulse, 0.42 + 0.42 * pulse, 1);
-        }
-        if (eyes.length > 0) eyes[0].eyeMat.opacity = 0.65 + 0.35 * pulse;
-        if (snakeHead) {
-            const dist = snakeHead.position.distanceTo(obs.position);
-            updateHeadExpression(obs, dist);
-            // Turn to face the snake every time it comes within the detection
-            // radius. Out of range the head holds its current orientation — it
-            // never returns to its spawn orientation.
-            if (dist < HEAD_DETECT_RANGE) {
-                trackHeadTowardSnake(obs, snakeHead.position, deltaTime);
+    // Eye flicker, expression and head tracking run every other frame; the
+    // head-turn slerp takes a doubled deltaTime so the lerp rate stays the same.
+    obstacleFrame++;
+    if (obstacleFrame % 2 === 0) {
+        const obstacleDt = deltaTime * 2;
+        const moaiTime = performance.now() * 0.001;
+        for (let i = 0; i < obstacles.length; i++) {
+            const obs = obstacles[i];
+            const eyes = obs.userData.eyes;
+            if (!eyes) continue;
+            const t = moaiTime * 2.1 + obs.userData.flickerSeed;
+            const pulse = 0.55 + 0.45 * (0.5 + 0.5 * Math.sin(t)) * (0.75 + 0.25 * Math.sin(t * 2.7 + i));
+            for (const e of eyes) {
+                e.haloMat.opacity = 0.40 + 0.50 * pulse;
+                e.halo.scale.set(0.42 + 0.42 * pulse, 0.42 + 0.42 * pulse, 1);
+            }
+            if (eyes.length > 0) eyes[0].eyeMat.opacity = 0.65 + 0.35 * pulse;
+            if (snakeHead) {
+                const dist = snakeHead.position.distanceTo(obs.position);
+                updateHeadExpression(obs, dist);
+                // Turn to face the snake every time it comes within the detection
+                // radius. Out of range the head holds its current orientation — it
+                // never returns to its spawn orientation.
+                if (dist < HEAD_DETECT_RANGE) {
+                    trackHeadTowardSnake(obs, snakeHead.position, obstacleDt);
+                }
             }
         }
     }
@@ -2320,6 +2777,13 @@ function animate(currentTime) {
         }
     }
     composer.render();
+
+    // Diagnostics: log renderer.info once every 120 frames (~2s at 60fps).
+    if (frameCounter % 120 === 0) {
+        console.log(
+            `[renderer.info] frame ${frameCounter} | calls ${renderer.info.render.calls} | triangles ${renderer.info.render.triangles} | points ${renderer.info.render.points} | lines ${renderer.info.render.lines} | geoms ${renderer.info.memory.geometries} | textures ${renderer.info.memory.textures}`
+        );
+    }
 }
 
         function handleLayoutChange() {
