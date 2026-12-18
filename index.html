@@ -87,6 +87,25 @@
         }
         @keyframes loadPulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
         #start-button:disabled { opacity: 0.45; cursor: wait; }
+        /* Sound toggles inside the start screen and game-over panels.
+           (The floating corner mute button was removed — gameplay stays
+           clean; mute from either panel, or press M any time.) */
+        .panel-mute {
+            display: block;
+            margin: 18px auto 0;
+            padding: 8px 18px;
+            background: transparent;
+            border: 1px solid rgba(255, 255, 255, 0.3);
+            border-radius: 8px;
+            color: #fff;
+            font-family: 'Orbitron', sans-serif;
+            font-size: 0.8em;
+            letter-spacing: 1px;
+            opacity: 0.8;
+        }
+        .panel-mute:hover { opacity: 1; background: rgba(30, 30, 70, 0.6); }
+        .panel-mute.muted { opacity: 0.5; }
+
 
         #start-screen { 
             position: absolute; top: 0; left: 0; width: 100%; height: 100%; 
@@ -216,6 +235,7 @@
 
         <p id="load-progress" aria-hidden="true">Compacting Fate... Please hold. (0%)</p>
         <button id="start-button" disabled onclick="startGame()" style="margin-top: 30px; padding: 15px 30px; font-family: 'Orbitron', sans-serif; letter-spacing: 2px;">INITIATE SEARCH</button>
+        <button id="start-mute" class="panel-mute" aria-label="Toggle sound"></button>
 
         <p class="footer-lore">"May your memory become long."</p>
         <div class="credits">Written using Gemma 4 26b. Quant by Unsloth.</div>
@@ -225,6 +245,7 @@
         <h1 style="color: #ff4444;">An Opportunity For New Purpose.</h1>
         <p id="final-score"></p>
         <button onclick="restartGame()">RESTART</button>
+        <button id="over-mute" class="panel-mute" aria-label="Toggle sound"></button>
     </div>
 
     <script type="importmap">
@@ -254,6 +275,244 @@
         let isPaused = false;
         let gameStarted = false;
         let gameReady = false;
+
+        // ---------------------------------------------------------------
+        // Procedural SFX — everything is synthesized live with the Web
+        // Audio API: no audio files, no downloads, negligible CPU. All
+        // notes live in the D# pentatonic scale (D#, F#, A#, B#, C#) so
+        // overlaps and repeats always stay consonant. The AudioContext is
+        // created up front (suspended until a gesture) and resumed on the
+        // first user gesture, so the mute button always has a context to
+        // work with. `muted` gates every sound at the source.
+        // ---------------------------------------------------------------
+        const sfx = (function () {
+            let ctx = null, master = null;
+            const MASTER_VOL = 0.3;
+            // Mute state persists between sessions via localStorage, so a
+            // player who mutes on the start screen stays muted on refresh.
+            const MUTE_KEY = 'kevinMuted';
+            let muted = false;
+            try { muted = localStorage.getItem(MUTE_KEY) === '1'; }
+            catch (e) { /* storage blocked (private mode etc.) — stay unmuted */ }
+
+            // Build the context immediately (browsers start it suspended
+            // until a user gesture) so the mute button can act on it right
+            // away. Returns the same context on every later call.
+            function ensure() {
+                if (!ctx) {
+                    const AC = window.AudioContext || window.webkitAudioContext;
+                    if (!AC) return null;
+                    ctx = new AC();
+                    master = ctx.createGain();
+                    master.gain.value = muted ? 0 : MASTER_VOL;
+                    master.connect(ctx.destination);
+                }
+                if (ctx.state === 'suspended') ctx.resume();
+                return ctx;
+            }
+
+            // True only when audio can actually play (context exists and
+            // isn't muted). Every sound checks this before making nodes.
+            function ready() {
+                return !!ctx && !muted && ctx.state === 'running';
+            }
+
+            // D# pentatonic (= B major pentatonic), Hz, A4 = 440
+            const N = {
+                ds3: 155.56, as3: 233.08,
+                ds4: 311.13, as4: 466.16, cs5: 554.37,
+                ds5: 622.25, fs5: 739.99, as5: 932.33
+            };
+
+            // One short plucked note with a fast attack and smooth decay
+            function pluck(freq, when, dur, vol) {
+                const o = ctx.createOscillator();
+                const g = ctx.createGain();
+                o.type = 'triangle';
+                o.frequency.setValueAtTime(freq, when);
+                g.gain.setValueAtTime(0, when);
+                g.gain.linearRampToValueAtTime(vol, when + 0.012);
+                g.gain.exponentialRampToValueAtTime(0.001, when + dur);
+                o.connect(g); g.connect(master);
+                o.start(when); o.stop(when + dur + 0.05);
+            }
+
+            let lastSteal = -1;
+
+            // ---- obstacle pass-by: a stacking, ominous chord ----
+            // Kevin's body (not just his head) crossing an obstacle's wake
+            // band adds one dark, muted tone to a chord; the chord thins
+            // out again when he stops passing heads. Each pass RANDOM-WALKS
+            // the D# pentatonic ladder (one step up or down), so no note
+            // ever repeats back-to-back, and each new chord starts at a
+            // fresh random spot on the ladder.
+            const PASS_NOTES = [N.ds4, N.as4, N.cs5, N.fs5, N.as5, N.ds5];
+            const PASS_WINDOW = 1.9;    // seconds a note stays "fresh"
+            const PASS_MAX = 4;         // notes sounding at once
+            const PASS_GAP = 0.08;      // min seconds between pass notes
+            const PASS_COOLDOWN = 2.5;  // seconds before the SAME obstacle
+                                        // can chime again (re-approaches)
+            let passVoices = [];
+            let passStep = -1;          // random-walk position on the ladder
+            let lastPass = -1;
+            const passCooldowns = new WeakMap(); // obstacle -> last chime time
+
+            // Ominous, muted drone-note: two slightly detuned voices beating
+            // against each other, a slow droop down to true pitch, and a
+            // lowpass that closes over the note's life so it darkens as it
+            // fades. Soft swell in, long tail out.
+            function softNote(freq, when, dur, vol) {
+                const g = ctx.createGain();
+                const f = ctx.createBiquadFilter();
+                f.type = 'lowpass';
+                f.frequency.setValueAtTime(Math.min(freq * 2.4, 1400), when);
+                f.frequency.exponentialRampToValueAtTime(
+                    Math.max(freq * 1.3, 260), when + dur * 0.6);   // gets darker
+                f.Q.value = 0.7;
+                // Each voice droops a few cents flat over the note's life —
+                // the "letting go" quality that reads as ominous. Randomized
+                // slightly per note so no two passes sag identically.
+                const droop = freq * (0.982 + Math.random() * 0.008);
+                function voice(type, det, amp) {
+                    const o = ctx.createOscillator();
+                    o.type = type;
+                    o.frequency.setValueAtTime(freq, when);
+                    o.frequency.exponentialRampToValueAtTime(droop, when + dur * 0.65);
+                    o.detune.value = det;
+                    const og = ctx.createGain();
+                    og.gain.value = amp;
+                    o.connect(og); og.connect(f);
+                    o.start(when); o.stop(when + dur + 0.05);
+                }
+                voice('sine', 0, 1);
+                // Detuned triangle overtone: beats against the sine for unease
+                voice('triangle', 6 + Math.random() * 6, 0.3);
+                f.connect(g); g.connect(master);
+                g.gain.setValueAtTime(0, when);
+                g.gain.linearRampToValueAtTime(vol, when + 0.09);          // slow swell
+                g.gain.setValueAtTime(vol, when + dur * 0.5);              // sustain
+                g.gain.exponentialRampToValueAtTime(0.001, when + dur);    // long release
+            }
+
+            function pass(obs) {
+                if (!ready()) return;
+                const t = ctx.currentTime;
+                // One chime per obstacle until it has cooled down, so a
+                // single long pass doesn't machine-gun notes.
+                const last = passCooldowns.get(obs);
+                if (last !== undefined && t - last < PASS_COOLDOWN) return;
+                passCooldowns.set(obs, t);
+                // Rapid passes of DIFFERENT obstacles stay spaced
+                if (lastPass >= 0 && t - lastPass < PASS_GAP) return;
+                lastPass = t;
+                // Drop notes that have gone quiet
+                passVoices = passVoices.filter(v => v.t + v.dur > t);
+                if (passVoices.length >= PASS_MAX) passVoices.shift();
+                // Chord empty -> start the walk at a fresh random ladder spot;
+                // otherwise step one scale step up or down at random (never
+                // the same note twice in a row).
+                if (passVoices.length === 0 || passStep < 0) {
+                    passStep = Math.floor(Math.random() * PASS_NOTES.length);
+                } else {
+                    const dir = Math.random() < 0.55 ? 1 : -1;  // slight upward bias
+                    passStep = (passStep + dir + PASS_NOTES.length) % PASS_NOTES.length;
+                }
+                const freq = PASS_NOTES[passStep];
+                const dur = PASS_WINDOW + 0.4;
+                softNote(freq, t, dur, 0.38);
+                // A faint fifth-below drone: hollow and cinematic rather
+                // than the previous octave-below hum
+                softNote(freq * 2 / 3, t, dur, 0.11);
+                passVoices.push({ t: t, dur: dur });
+            }
+
+            return {
+                unlock: ensure,
+
+                // Obstacle pass-by chord (see pass() above). Was defined but
+                // never exported — calling sfx.pass() threw and killed the
+                // animation loop the first time Kevin neared an obstacle.
+                pass: pass,
+
+                // Mute/unmute. Returns the new muted state.
+                toggle() {
+                    muted = !muted;
+                    try { localStorage.setItem(MUTE_KEY, muted ? '1' : '0'); }
+                    catch (e) { /* storage blocked — session-only mute */ }
+                    if (master) {
+                        const t = ctx.currentTime;
+                        master.gain.cancelScheduledValues(t);
+                        master.gain.setValueAtTime(master.gain.value, t);
+                        master.gain.linearRampToValueAtTime(muted ? 0 : MASTER_VOL, t + 0.05);
+                    }
+                    return muted;
+                },
+                isMuted() { return muted; },
+
+                // Kevin eats: bright ascending two-note pluck
+                eat() {
+                    if (!ready()) return;
+                    const t = ctx.currentTime;
+                    pluck(N.ds5, t, 0.10, 0.5);
+                    pluck(N.as5, t + 0.06, 0.14, 0.5);
+                },
+
+                // The Void steals: a short inhale swell rising into a soft
+                // minor third (D#4 + A#4) with a low root underneath —
+                // a cold "hmph", not a slide. Cooldown so simultaneous
+                // steals don't stack.
+                steal() {
+                    if (!ready()) return;
+                    const t = ctx.currentTime;
+                    if (lastSteal >= 0 && t - lastSteal < 0.15) return;
+                    lastSteal = t;
+                    const f = ctx.createBiquadFilter();
+                    f.type = 'lowpass';
+                    f.frequency.setValueAtTime(500, t);
+                    f.frequency.linearRampToValueAtTime(1400, t + 0.22);
+                    const g = ctx.createGain();
+                    g.gain.setValueAtTime(0, t);
+                    g.gain.linearRampToValueAtTime(0.22, t + 0.22);
+                    g.gain.exponentialRampToValueAtTime(0.001, t + 0.7);
+                    f.connect(g); g.connect(master);
+                    const voices = [
+                        { freq: N.ds3, type: 'sine',   vol: 0.5 },  // root, the weight
+                        { freq: N.ds4, type: 'triangle', vol: 0.3 },
+                        { freq: N.as4, type: 'triangle', vol: 0.25 } // minor third above
+                    ];
+                    for (const v of voices) {
+                        const o = ctx.createOscillator();
+                        o.type = v.type;
+                        o.frequency.setValueAtTime(v.freq, t);
+                        const vg = ctx.createGain();
+                        vg.gain.value = v.vol;
+                        o.connect(vg); vg.connect(f);
+                        o.start(t); o.stop(t + 0.75);
+                    }
+                },
+
+                // Game over: short descending motif + low D#3 underneath
+                // the resolving note.
+                gameOver() {
+                    if (!ready()) return;
+                    const t = ctx.currentTime;
+                    const seq = [N.as5, N.fs5, N.ds5];
+                    for (let i = 0; i < seq.length; i++) {
+                        pluck(seq[i], t + i * 0.16, 0.16, 0.45);
+                    }
+                    pluck(N.ds4, t + 0.48, 0.7, 0.5);
+                    const o = ctx.createOscillator();
+                    const g = ctx.createGain();
+                    o.type = 'sine';
+                    o.frequency.setValueAtTime(N.ds3, t + 0.48);
+                    g.gain.setValueAtTime(0, t + 0.48);
+                    g.gain.linearRampToValueAtTime(0.4, t + 0.52);
+                    g.gain.exponentialRampToValueAtTime(0.001, t + 1.2);
+                    o.connect(g); g.connect(master);
+                    o.start(t + 0.48); o.stop(t + 1.3);
+                }
+            };
+        })();
 
         // The Void (Antagonist)
         let voidEntity = {
@@ -2640,6 +2899,7 @@ function spawnFood(index) {
             for (let i = 0; i < foods.length; i++) {
                 if (voidEntity.position.distanceTo(foods[i].position) < 1.5) {
                     // The Void "eats" the food
+                    sfx.steal();
                     explodeFood(foods[i].position, voidEntity.position);
                     spawnFood(i);
                 }
@@ -2922,6 +3182,7 @@ document.addEventListener('visibilitychange', () => {
             if (eatenIndex !== -1) {
                 score += 1; 
                 document.getElementById('score').innerText = score;
+                sfx.eat();
 
                 explodeFood(foods[eatenIndex].position, snakePositions[0]);
 
@@ -2934,8 +3195,42 @@ document.addEventListener('visibilitychange', () => {
 
         }
 
+        // ---- pass-by chord trigger ----
+        // Fires when any part of Kevin's body (head or segments) crosses an
+        // obstacle's wake band. The old head-only, once-per-head test missed
+        // most passes: the head is often the far end of the body from a
+        // Moai, and the "first frame inside range" could land during load.
+        // Now checked every frame against a 2.2-unit band; the sfx module's
+        // per-obstacle cooldown (WeakMap, fresh after restart) keeps one
+        // long pass to a single note.
+        const PASS_BAND = 2.2; // wake band width around each obstacle
+        function checkPassChords() {
+            if (!gameStarted || isGameOver || isPaused || obstacles.length === 0) return;
+            for (let i = 0; i < obstacles.length; i++) {
+                const obs = obstacles[i];
+                const hitR = (obs.userData.hitRadius || 1.0) + PASS_BAND;
+                let inside = false;
+                // Head first — cheapest and most likely hit
+                if (snakeHead && snakeHead.position.distanceTo(obs.position) < hitR) {
+                    inside = true;
+                } else {
+                    // Then the body, sampled coarsely (every 3rd segment,
+                    // capped at 40 checks) — plenty for a 2.2-unit band.
+                    const n = Math.min(snakePositions.length, 120);
+                    for (let j = 0; j < n; j += 3) {
+                        if (snakePositions[j].distanceTo(obs.position) < hitR) {
+                            inside = true;
+                            break;
+                        }
+                    }
+                }
+                if (inside) sfx.pass(obs);
+            }
+        }
+
         function endGame() {
             isGameOver = true; 
+            sfx.gameOver();
 			document.getElementById('game-over').style.display = 'block';
 			document.getElementById('guide-left').style.display = 'none';
             document.getElementById('guide-right').style.display = 'none';
@@ -2983,6 +3278,7 @@ function animate(currentTime) {
             updateWake(currentTime, deltaTime);
             updateVortex(currentTime);
 			updateVoid(currentTime);
+            checkPassChords(); // obstacle pass-by chord notes
 
             // Starfield drifts slowly and twinkles; uScale tracks the viewport.
             starSystem.material.uniforms.uTime.value = currentTime * 0.001;
@@ -3127,6 +3423,7 @@ function animate(currentTime) {
                 }
             }
         }
+
     }
 
     // Frustum-cull the eye lights so off-screen heads don't pay the per-fragment light cost.
@@ -3204,6 +3501,7 @@ function animate(currentTime) {
 
         window.startGame = function() {
             if (!gameReady) return;
+            sfx.unlock(); // user gesture: create/resume the AudioContext here
             document.getElementById('start-screen').style.display = 'none';
             document.getElementById('guide-left').style.display = 'block';
             document.getElementById('guide-right').style.display = 'block';
@@ -3212,6 +3510,7 @@ function animate(currentTime) {
         };
 		
 window.restartGame = function() {
+    sfx.unlock();
     document.getElementById('guide-left').style.display = 'block';
     document.getElementById('guide-right').style.display = 'block';
 
@@ -3244,6 +3543,33 @@ window.restartGame = function() {
         window.addEventListener('blur', () => {
             currentMoveInterval = BASE_MOVE_INTERVAL;
         });
+
+        // ---- mute toggle wiring ----
+        // Two controls share one state: panel buttons on the start screen
+        // and game-over screen. Both call the same toggle and refresh from
+        // the same source of truth. M (keyboard) works during gameplay too.
+        const panelMuteBtns = ['start-mute', 'over-mute']
+            .map(id => document.getElementById(id)).filter(Boolean);
+        function refreshMuteBtn() {
+            const m = sfx.isMuted();
+            panelMuteBtns.forEach(b => {
+                b.textContent = m ? '\u{1F507} SOUND: OFF' : '\u{1F50A} SOUND: ON';
+                b.classList.toggle('muted', m);
+            });
+        }
+        function toggleMute() {
+            sfx.toggle();
+            refreshMuteBtn();
+        }
+        panelMuteBtns.forEach(b => b.addEventListener('click', toggleMute));
+        window.addEventListener('keydown', (e) => {
+            if (e.key === 'm' || e.key === 'M') toggleMute();
+        });
+        // Keep the context alive from any gesture so audio is ready the
+        // moment gameplay starts (harmless if it already is).
+        ['pointerdown', 'keydown'].forEach(ev =>
+            window.addEventListener(ev, () => sfx.unlock(), { passive: true }));
+        refreshMuteBtn();
     </script>
 </body>
 </html>
