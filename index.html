@@ -749,21 +749,6 @@ let deltaTime = 0;
         scene.fog = new THREE.FogExp2(0x050514, 0.06);
         const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
 
-        // TEMP DEBUG (remove after vortex investigation): ?dbg=1 shows a corner
-        // HUD with the vortex shader clock, camera altitude and Kevin's latitude;
-        // ?camlock=1 freezes the camera 3s after start so camera motion can be
-        // told apart from shader time. Both are removed once the cause is found.
-        const QP = new URLSearchParams(location.search);
-        const DBG = QP.has('dbg');
-        const CAMLOCK = QP.has('camlock');
-        let camLockStart = 0;
-        let camLockSnap = null;
-        let dbgEl = null;
-        if (DBG) {
-            dbgEl = document.createElement('div');
-            dbgEl.style.cssText = 'position:fixed;top:8px;left:8px;z-index:999;font:12px/1.5 monospace;color:#00ffaa;background:rgba(0,0,0,0.65);padding:6px 10px;pointer-events:none;white-space:pre';
-            document.body.appendChild(dbgEl);
-        }
 		// antialias is OFF on purpose: the scene is drawn into the EffectComposer's
 		// render target (which has no MSAA), so the renderer's MSAA flag never
 		// touches the scene — it was pure overhead. The bloom + additive glows
@@ -1312,20 +1297,18 @@ let deltaTime = 0;
             if (!vortexSystem.tunnelGroup || !vortexSystem.meshTunnel) return;
             // Edge-on / underside fade: the fabric is a flat sheet in the
             // equatorial plane, and the chase camera dips below that plane as
-            // Kevin wanders south. Seen from edge-on or below, the ring lines
-            // alias into zigzags and the throat core blooms — the "vortex
-            // building up" look from the round-5 investigation. Fade the whole
-            // well out as the camera's view of the sheet flattens: the fabric
-            // is only hidden while the camera is at/below the sheet plane
-            // looking outward, which is exactly when it looks worst. The
-            // well still reads as caught-in-a-well from above (the start
-            // look, lat > 0), and the starfield carries the southward views.
+            // Kevin wanders south. The fade originally existed to hide the
+            // aliased zigzag/throat-bloom garbage of edge-on views — but the
+            // winding cap fixed that at the source, so the curve is now pushed
+            // much lower: the well's depth stays visible as Kevin crosses the
+            // equator and descends the southern side (the view that shows the
+            // funnel walls plunging away), and the fabric only disappears for
+            // the most extreme underside/inside-the-throat views.
             const camY = camera.position.y;
-            const camDist = camera.position.length();
-            // Full fabric above y=+4; fully gone by y=-1 (grazing).
-            // sqrt keeps the curve steep near the plane so the fade happens
-            // while the sheet still reads edge-on, not after it's already ugly.
-            const edgeFade = THREE.MathUtils.clamp(Math.sqrt(Math.max(camY + 1.0, 0.0) / 5.0), 0.0, 1.0);
+            // Full fabric above y=+1; fully gone by y=-8 (deep southern).
+            // sqrt keeps the falloff gentle through the equator/mid-south and
+            // steeper only near the deep underside.
+            const edgeFade = THREE.MathUtils.clamp(Math.sqrt(Math.max(camY + 8.0, 0.0) / 9.0), 0.0, 1.0);
             // Smooth the value so it never pops if the camera hovers near y=0
             // (lerp rate keeps it well behind the camera's own smoothing).
             if (vortexSystem.edgeFade === undefined) vortexSystem.edgeFade = edgeFade;
@@ -3513,21 +3496,6 @@ function animate(currentTime) {
                 updateTrail(currentTime * 0.001);
                 updateDust(currentTime * 0.001);
 
-                if (CAMLOCK && !camLockSnap) {
-                    // TEMP DEBUG: fly normally for 3s, THEN snapshot + freeze.
-                    // (Round-4 bug: freezing from frame 1 locked the camera at
-                    // the origin — the HUD's camR=0.0 caught it.)
-                    if (!camLockStart) camLockStart = performance.now();
-                    if (performance.now() - camLockStart > 3000) {
-                        camLockSnap = { pos: camera.position.clone(), up: currentCameraUp.clone(), target: visualHeadPos.clone() };
-                    }
-                }
-                if (CAMLOCK && camLockSnap) {
-                    camera.position.copy(camLockSnap.pos);
-                    currentCameraUp.copy(camLockSnap.up);
-                    camera.up.copy(camLockSnap.up);
-                    camera.lookAt(camLockSnap.target);
-                } else {
                 const headLerpAlpha = 1 - Math.exp(-1.5 * deltaTime);
                 visualHeadPos.lerp(snakeHead.position, headLerpAlpha);
 
@@ -3551,7 +3519,6 @@ function animate(currentTime) {
                 currentCameraUp.lerp(cameraTargetUp, upLerpAlpha);
                 camera.up.copy(currentCameraUp);
                 camera.lookAt(visualHeadPos);
-                }
 
                 // (mainLight removed — no overhead light)
 
@@ -3624,16 +3591,6 @@ function animate(currentTime) {
             }
         }
     }
-    // TEMP DEBUG HUD: shows the vortex shader clock, camera altitude and
-    // Kevin's latitude, so screenshots carry the data we need.
-    if (DBG && dbgEl) {
-        const vt = vortexSystem.meshTunnel ? vortexSystem.meshTunnel.material.uniforms.uTime.value : 0;
-        const lat = snakeHead ? Math.asin(THREE.MathUtils.clamp(snakeHead.position.y / RADIUS, -1, 1)) * 180 / Math.PI : 0;
-        dbgEl.textContent =
-            'vt=' + vt.toFixed(1) + 's  page=' + (performance.now() * 0.001).toFixed(1) + 's\n' +
-            'camY=' + camera.position.y.toFixed(2) + '  camR=' + camera.position.length().toFixed(1) + '\n' +
-            'lat=' + lat.toFixed(1) + 'deg  ' + (isGameOver ? 'OVER' : isPaused ? 'PAUSED' : 'PLAY');
-    }
 
     composer.render();
 
@@ -3700,9 +3657,6 @@ function animate(currentTime) {
             requestAnimationFrame(animate);
         };
 		
-// TEMP DEBUG (remove): console handles for shader testing
-window.__dbg = { vortexSystem, scene, camera, renderer, composer };
-
 window.restartGame = function() {
     sfx.unlock();
     document.getElementById('guide-left').style.display = 'block';
