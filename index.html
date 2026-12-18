@@ -255,7 +255,7 @@
         <button id="start-mute" class="panel-mute" aria-label="Toggle sound"></button>
 
         <p class="footer-lore">"May your memory become long."</p>
-        <div class="credits">Written using Gemma 4 26b. Quant by Unsloth.</div>
+        <div class="credits">Written using Qwen 4 35b. Quant by Unsloth.</div>
     </div>
 
     <div id="game-over">
@@ -444,6 +444,81 @@
                 passVoices.push({ t: t, dur: dur });
             }
 
+            // ---- The Void: a low, ominous heartbeat pulse ----
+            // A continuous sub-bass drone (D#2 — an octave under the pass
+            // chord's root) with a detuned pair beating for unease, behind a
+            // dark lowpass. An LFO gates its amplitude into a slow pulse.
+            // The void's distance to Kevin's head drives everything: far
+            // away it is silent; as it closes, the pulse swells, quickens
+            // (0.7 Hz calm -> 2.7 Hz panic) and the beat tightens — dread
+            // you hear before the void is even in view. Started with the
+            // game, stopped at game over.
+            const VOID_RADIUS = 18.0;   // world units where the pulse begins
+            let voidNodes = null;       // null while not running
+
+            function voidStart() {
+                const c = ensure();
+                if (!c || voidNodes) return;
+                const t = c.currentTime;
+                const filter = c.createBiquadFilter();
+                filter.type = 'lowpass';
+                filter.frequency.value = 240;
+                filter.Q.value = 0.8;
+                const pulse = c.createGain();   // LFO-modulated amplitude
+                pulse.gain.value = 0.42;
+                const out = c.createGain();     // proximity volume
+                out.gain.value = 0;
+                filter.connect(pulse);
+                pulse.connect(out);
+                out.connect(master);
+                function voice(freq, type, amp, det) {
+                    const o = c.createOscillator();
+                    o.type = type;
+                    o.frequency.value = freq;
+                    o.detune.value = det;
+                    const g = c.createGain();
+                    g.gain.value = amp;
+                    o.connect(g);
+                    g.connect(filter);
+                    o.start(t);
+                    return o;
+                }
+                const o1 = voice(N.ds3 / 2, 'sine', 1.0, 0);                // D#2 root, the weight
+                const o2 = voice(N.ds3 / 2 * 1.005, 'triangle', 0.35, 4);   // beats for unease
+                const lfo = c.createOscillator();
+                lfo.type = 'sine';
+                lfo.frequency.value = 0.7;
+                const depth = c.createGain();
+                depth.gain.value = 0.30;
+                lfo.connect(depth);
+                depth.connect(pulse.gain);  // wobbles pulse.gain around 0.42
+                lfo.start(t);
+                voidNodes = { o1: o1, o2: o2, lfo: lfo, out: out };
+            }
+
+            // dist: world-space distance from the void to Kevin's head.
+            function voidUpdate(dist) {
+                if (!voidNodes) return;
+                const t = ctx.currentTime;
+                const p = Math.max(0, 1 - dist / VOID_RADIUS);
+                const ease = p * p;  // builds slowly, spikes near contact
+                voidNodes.out.gain.setTargetAtTime(ease * 0.85, t, 0.25);
+                voidNodes.lfo.frequency.setTargetAtTime(0.7 + ease * 2.2, t, 0.4);
+            }
+
+            function voidStop() {
+                if (!voidNodes) return;
+                const t = ctx.currentTime;
+                const n = voidNodes;
+                voidNodes = null;
+                n.out.gain.cancelScheduledValues(t);
+                n.out.gain.setValueAtTime(n.out.gain.value, t);
+                n.out.gain.linearRampToValueAtTime(0, t + 0.6);
+                setTimeout(() => {
+                    try { n.o1.stop(); n.o2.stop(); n.lfo.stop(); } catch (e) { /* already stopped */ }
+                }, 800);
+            }
+
             return {
                 unlock: ensure,
 
@@ -451,6 +526,11 @@
                 // never exported — calling sfx.pass() threw and killed the
                 // animation loop the first time Kevin neared an obstacle.
                 pass: pass,
+
+                // Void heartbeat (see voidStart/voidUpdate/voidStop above)
+                voidStart: voidStart,
+                voidUpdate: voidUpdate,
+                voidStop: voidStop,
 
                 // Mute/unmute. Returns the new muted state.
                 toggle() {
@@ -2989,6 +3069,12 @@ function spawnFood(index) {
                     spawnFood(i);
                 }
             }
+
+            // 5. Ominous heartbeat: the pulse swells as the void closes on
+            // Kevin's head (silent beyond VOID_RADIUS, panic at contact)
+            if (snakeHead) {
+                sfx.voidUpdate(voidEntity.position.distanceTo(snakeHead.position));
+            }
         }
 
 
@@ -3377,6 +3463,7 @@ document.addEventListener('visibilitychange', () => {
         function endGame(cause) {
             isGameOver = true; 
             sfx.gameOver();
+            sfx.voidStop(); // the heartbeat dies with the run
 			document.getElementById('game-over').style.display = 'block';
 			document.getElementById('guide-left').style.display = 'none';
             document.getElementById('guide-right').style.display = 'none';
@@ -3650,6 +3737,7 @@ function animate(currentTime) {
         window.startGame = function() {
             if (!gameReady) return;
             sfx.unlock(); // user gesture: create/resume the AudioContext here
+            sfx.voidStart(); // the void's heartbeat begins with the game
             document.getElementById('start-screen').style.display = 'none';
             document.getElementById('guide-left').style.display = 'block';
             document.getElementById('guide-right').style.display = 'block';
@@ -3659,6 +3747,7 @@ function animate(currentTime) {
 		
 window.restartGame = function() {
     sfx.unlock();
+    sfx.voidStart();
     document.getElementById('guide-left').style.display = 'block';
     document.getElementById('guide-right').style.display = 'block';
 
