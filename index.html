@@ -72,6 +72,23 @@
             }
         }
         #game-over { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; text-align: center; display: none; background: rgba(0,0,0,0.9); padding: 40px; border: 2px solid #ff4444; border-radius: 15px; z-index: 10; }
+        /* Procedural game-over quote: italic body + small-caps attribution.
+           Max-width keeps long Lovecraft lines from stretching the panel. */
+        #death-quote {
+            font-style: italic;
+            max-width: 420px;
+            margin: 18px auto 0;
+            line-height: 1.55;
+            color: #e8e8f0;
+        }
+        #death-quote .dq-source {
+            display: block;
+            margin-top: 8px;
+            font-style: normal;
+            font-size: 0.8em;
+            letter-spacing: 1px;
+            color: #9a9ab0;
+        }
         button { background: #00ffaa; border: none; padding: 10px 20px; font-weight: bold; cursor: pointer; margin-top: 20px; }
         #pause-ui { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: white; font-size: 3em; display: none; pointer-events: none; }
 
@@ -244,6 +261,7 @@
     <div id="game-over">
         <h1 style="color: #ff4444;">An Opportunity For New Purpose.</h1>
         <p id="final-score"></p>
+        <p id="death-quote"></p>
         <button onclick="restartGame()">RESTART</button>
         <button id="over-mute" class="panel-mute" aria-label="Toggle sound"></button>
     </div>
@@ -618,7 +636,10 @@
             warpScale: 7,
             ringSpacing: 1.2,
             spokes: 40,
-            opacity: 0.75
+            opacity: 0.75,
+            // Edge-on fade state (set in updateVortex): 0 = hidden, 1 = full.
+            edgeFade: 1,
+            sparkFade: 1
         };
         let foodExplosionSystem = {
             mesh: null,
@@ -727,6 +748,22 @@ let deltaTime = 0;
         // bright and unmuddled. Tune FOG_DENSITY to taste.
         scene.fog = new THREE.FogExp2(0x050514, 0.06);
         const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+
+        // TEMP DEBUG (remove after vortex investigation): ?dbg=1 shows a corner
+        // HUD with the vortex shader clock, camera altitude and Kevin's latitude;
+        // ?camlock=1 freezes the camera 3s after start so camera motion can be
+        // told apart from shader time. Both are removed once the cause is found.
+        const QP = new URLSearchParams(location.search);
+        const DBG = QP.has('dbg');
+        const CAMLOCK = QP.has('camlock');
+        let camLockStart = 0;
+        let camLockSnap = null;
+        let dbgEl = null;
+        if (DBG) {
+            dbgEl = document.createElement('div');
+            dbgEl.style.cssText = 'position:fixed;top:8px;left:8px;z-index:999;font:12px/1.5 monospace;color:#00ffaa;background:rgba(0,0,0,0.65);padding:6px 10px;pointer-events:none;white-space:pre';
+            document.body.appendChild(dbgEl);
+        }
 		// antialias is OFF on purpose: the scene is drawn into the EffectComposer's
 		// render target (which has no MSAA), so the renderer's MSAA flag never
 		// touches the scene — it was pure overhead. The bloom + additive glows
@@ -920,8 +957,25 @@ let deltaTime = 0;
 
                         // Differential swirl — the fabric rotates faster toward
                         // the throat, winding the spokes into spiral arms like
-                        // the reference galaxy instead of turning as one disk
-                        float swirl = uTime * (0.12 + 0.9 / (1.0 + r * 0.28));
+                        // the reference galaxy instead of turning as one disk.
+                        //
+                        // WINDING CAP: the differential part used to accumulate
+                        // without bound (T * rate(r)), winding the spokes into
+                        // ever-tighter spiral fans near the throat. Once the
+                        // winding dropped below pixel resolution the spoke lines
+                        // aliased: fwidth(spokePhase) exploded and the AA term
+                        // saturated, turning the wound region into a solid
+                        // bright fan (additive + bloom = "super bright funnel"
+                        // that grows with play time). The differential winding
+                        // now saturates smoothly at the gentle spiral of the
+                        // opening seconds — exp() keeps it GLSL-ES-1.0 safe.
+                        // A slow RIGID rotation (0.04 rad/s) keeps the sheet
+                        // visibly turning forever; rigid rotation cannot wind,
+                        // so it never reintroduces the aliasing.
+                        float swirlT = mod(uTime, 86400.0);
+                        float swirl = swirlT * 0.04
+                                    + 4.0 * (1.0 - exp(-swirlT / 4.0))
+                                    * (0.12 + 0.9 / (1.0 + r * 0.28));
                         float cs = cos(swirl), sn = sin(swirl);
                         vec2 rotated = mat2(cs, -sn, sn, cs) * pos.xy;
                         pos.xy = rotated;
@@ -938,7 +992,7 @@ let deltaTime = 0;
                         // the equator (where it must never lift the sheet into
                         // the planet).
                         float ang = atan(pos.y, pos.x);
-                        vec2 np = vec2(r * 0.30 - uTime * 0.6, ang * 2.5 + uTime * 0.35);
+                        vec2 np = vec2(r * 0.30 - mod(uTime, 86400.0) * 0.6, ang * 2.5 + mod(uTime, 86400.0) * 0.35);
                         // 2-octave fbm for the ripple — the displacement is a
                         // gentle swell, the third octave was invisible detail
                         float ripple = (fbm2(np) - 0.5) * 2.0;
@@ -968,8 +1022,8 @@ let deltaTime = 0;
                         // slow, low-frequency bend; the saved octave is pure
                         // fragment-shader cost on weak GPUs
                         vec2 wc = vLocal * 0.06;
-                        float w1 = fbm2(wc + vec2(uTime * 0.10, 0.0));
-                        float w2 = fbm2(wc + vec2(5.2, 1.3) - vec2(0.0, uTime * 0.08));
+                        float w1 = fbm2(wc + vec2(mod(uTime, 86400.0) * 0.10, 0.0));
+                        float w2 = fbm2(wc + vec2(5.2, 1.3) - vec2(0.0, mod(uTime, 86400.0) * 0.08));
                         float turb = (w1 + w2) - 1.0; // -1..1
                         float turbAmt = 0.3 + 0.7 * (1.0 - smoothstep(8.0, 50.0, vR));
 
@@ -977,7 +1031,7 @@ let deltaTime = 0;
                         // visibly falling into the well — and are bent by the
                         // turbulence field
                         float vRw = vR + turb * 1.5 * turbAmt;
-                        float ringPhase = (vRw + uTime * 0.4) / uRingSpacing;
+                        float ringPhase = (vRw + mod(uTime, 86400.0) * 0.4) / uRingSpacing;
                         float ring = 1.0 - min(abs(fract(ringPhase) - 0.5) / (fwidth(ringPhase) * 1.4), 1.0);
 
                         // Spokes, also bent by the turbulence
@@ -992,7 +1046,7 @@ let deltaTime = 0;
                         // Color: spiral hue arms wind into the throat (radius
                         // + angle term) and the turbulence shifts them around,
                         // so the sheet cycles the full psychedelic palette
-                        float arm = vR * 0.05 + theta * 0.1591549 + uTime * 0.05;
+                        float arm = vR * 0.05 + theta * 0.1591549 + mod(uTime, 86400.0) * 0.05;
                         float hue = arm + turb * 0.22;
                         vec3 lineColor = pal(hue);
 
@@ -1003,12 +1057,12 @@ let deltaTime = 0;
                         // Nebula mist — a very subtle colored haze behind the
                         // lines. Kept low so the grid structure stays the
                         // star; the mist only adds depth, never drowns it.
-                        float mist = fbm2(vec2(vR * 0.09 - uTime * 0.12, theta * 1.5 + turb));
+                        float mist = fbm2(vec2(vR * 0.09 - mod(uTime, 86400.0) * 0.12, theta * 1.5 + turb));
                         mist = pow(mist, 3.0);
                         vec3 mistColor = pal(hue + 0.15);
 
                         float edge = 1.0 - smoothstep(48.0, 70.0, vR);
-                        float shimmer = 0.85 + 0.15 * sin(uTime * 1.4 + vR * 0.05 + turb * 2.0);
+                        float shimmer = 0.85 + 0.15 * sin(mod(uTime, 86400.0) * 1.4 + vR * 0.05 + turb * 2.0);
 
                         // Quiet rim: the sheet's flat outer region sits at eye
                         // level when Kevin crosses the equator and would sweep
@@ -1065,6 +1119,7 @@ let deltaTime = 0;
                 uniforms: {
                     uTime: { value: 0 },
                     uScale: { value: 1 },
+                    uFade: { value: 1 },
                     uWarpDepth: { value: warpDepth },
                     uWarpScale: { value: warpScale }
                 },
@@ -1073,6 +1128,7 @@ let deltaTime = 0;
                     attribute vec2 aMisc;
                     uniform float uTime;
                     uniform float uScale;
+                    uniform float uFade;
                     uniform float uWarpDepth;
                     uniform float uWarpScale;
                     varying vec3 vColor;
@@ -1081,21 +1137,29 @@ let deltaTime = 0;
                         return 0.55 + 0.45 * cos(6.28318 * (t + vec3(0.00, 0.30, 0.55)));
                     }
                     void main() {
+                        // Bounded clock: the fabric shader wraps uTime the same
+                        // way (mod 86400) so long sessions never push the noise
+                        // and trig arguments into float-precision mush
+                        float T = mod(uTime, 86400.0);
                         // life 0 -> 1: born at the rim, spirals into the
                         // throat, dies in the core. fract() wraps it forever.
-                        float life = fract(aSeed.x + uTime * (0.02 + aSeed.z * 0.035));
+                        float life = fract(aSeed.x + T * (0.02 + aSeed.z * 0.035));
                         float rOuter = 24.0 + aMisc.y * 42.0;
                         float r = mix(rOuter, 2.5, life);
 
-                        // Same differential swirl as the fabric, plus extra
-                        // winding as the ember falls inward
-                        float swirl = uTime * (0.12 + 0.9 / (1.0 + r * 0.28)) + life * 7.0;
+                        // Same capped differential swirl as the fabric (the
+                        // winding cap that fixed the bright-fan aliasing),
+                        // plus extra winding as the ember falls inward
+                        float swirl = T * 0.04
+                                    + 4.0 * (1.0 - exp(-T / 4.0))
+                                    * (0.12 + 0.9 / (1.0 + r * 0.28))
+                                    + life * 7.0;
                         float ang = aSeed.y * 6.28318530718 + swirl;
 
                         // Ride the fabric's warped surface (same dip + breathe)
-                        float breathe = 1.0 + 0.10 * sin(uTime * 0.9);
+                        float breathe = 1.0 + 0.10 * sin(T * 0.9);
                         float warp = -uWarpDepth * breathe / (1.0 + pow(r / uWarpScale, 2.0));
-                        float jitter = sin(uTime * 2.0 + aSeed.y * 40.0) * 0.6;
+                        float jitter = sin(T * 2.0 + aSeed.y * 40.0) * 0.6;
 
                         vec3 pos = vec3(cos(ang) * r, sin(ang) * r, warp + jitter);
                         // Quiet rim: fade sparks born out at the rim radius
@@ -1110,10 +1174,10 @@ let deltaTime = 0;
                         gl_PointSize = min(size * uScale / -mvPosition.z, 20.0);
 
                         // Fade in at birth, twinkle, fade out in the core
-                        float twinkle = 0.6 + 0.4 * sin(uTime * 3.0 + aSeed.y * 60.0);
+                        float twinkle = 0.6 + 0.4 * sin(T * 3.0 + aSeed.y * 60.0);
                         vAlpha = smoothstep(0.0, 0.08, life)
                                * (1.0 - smoothstep(0.80, 1.0, life))
-                               * twinkle * quiet;
+                               * twinkle * quiet * uFade;
                         vColor = pal(life * 0.6 + aMisc.y + r * 0.02) * 1.3;
                     }
                 `,
@@ -1246,6 +1310,33 @@ let deltaTime = 0;
 
         function updateVortex(time) {
             if (!vortexSystem.tunnelGroup || !vortexSystem.meshTunnel) return;
+            // Edge-on / underside fade: the fabric is a flat sheet in the
+            // equatorial plane, and the chase camera dips below that plane as
+            // Kevin wanders south. Seen from edge-on or below, the ring lines
+            // alias into zigzags and the throat core blooms — the "vortex
+            // building up" look from the round-5 investigation. Fade the whole
+            // well out as the camera's view of the sheet flattens: the fabric
+            // is only hidden while the camera is at/below the sheet plane
+            // looking outward, which is exactly when it looks worst. The
+            // well still reads as caught-in-a-well from above (the start
+            // look, lat > 0), and the starfield carries the southward views.
+            const camY = camera.position.y;
+            const camDist = camera.position.length();
+            // Full fabric above y=+4; fully gone by y=-1 (grazing).
+            // sqrt keeps the curve steep near the plane so the fade happens
+            // while the sheet still reads edge-on, not after it's already ugly.
+            const edgeFade = THREE.MathUtils.clamp(Math.sqrt(Math.max(camY + 1.0, 0.0) / 5.0), 0.0, 1.0);
+            // Smooth the value so it never pops if the camera hovers near y=0
+            // (lerp rate keeps it well behind the camera's own smoothing).
+            if (vortexSystem.edgeFade === undefined) vortexSystem.edgeFade = edgeFade;
+            vortexSystem.edgeFade += (edgeFade - vortexSystem.edgeFade) * 0.08;
+            const fade = vortexSystem.edgeFade;
+            vortexSystem.meshTunnel.material.uniforms.uOpacity.value = vortexSystem.opacity * fade;
+            if (vortexSystem.sparkMaterial) {
+                // Sparks ride the fabric, so they fade with it (uScale is set
+                // in the block below, after this).
+                vortexSystem.sparkFade = fade;
+            }
 
             // The well is fixed in world space (set up once in setupVortex) —
             // only its breathing/swirl/turbulence time uniforms need updates.
@@ -1254,7 +1345,10 @@ let deltaTime = 0;
             if (vortexSystem.sparkMaterial) {
                 vortexSystem.sparkMaterial.uniforms.uTime.value = t;
                 vortexSystem.sparkMaterial.uniforms.uScale.value =
-                    window.innerHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
+                    window.innerHeight / (2 * THREE.MathUtils.degToRad(camera.fov * 0.5));
+                // Spark alpha multiplier: uOpacity is not in the spark shader,
+                // so fade via a dedicated uniform instead.
+                vortexSystem.sparkMaterial.uniforms.uFade.value = vortexSystem.edgeFade === undefined ? 1.0 : vortexSystem.edgeFade;
             }
         }
 
@@ -2561,6 +2655,10 @@ function spawnFood(index) {
             const boundaryLimitSq = boundaryLimit * boundaryLimit;
             const pos = smokeSystem.positions;
             const alphas = smokeSystem.alphas;
+            // Velocities and wobble were tuned as per-frame amounts at 60fps;
+            // scaling by dt*60 makes drift frame-rate independent (identical
+            // at 60Hz, same distance per second everywhere).
+            const step = deltaTime * 60;
 
             for (let i = 0; i < smokeSystem.maxParticles; i++) {
                 if (smokeSystem.active[i] === 0) { alphas[i] = 0; continue; }
@@ -2568,9 +2666,9 @@ function spawnFood(index) {
                 const i3 = i * 3;
                 const wobble = Math.sin(time * 0.001 + pos[i3 + 1]) * 0.005;
 
-                pos[i3] += vel.x + wobble;
-                pos[i3 + 1] += vel.y;
-                pos[i3 + 2] += vel.z;
+                pos[i3] += (vel.x + wobble) * step;
+                pos[i3 + 1] += vel.y * step;
+                pos[i3 + 2] += vel.z * step;
 
                 smokeSystem.lives[i] += (0.02 * 60) * deltaTime;
                 if (smokeSystem.lives[i] > smokeSystem.maxLives[i]) {
@@ -2886,8 +2984,12 @@ function spawnFood(index) {
             }
 
             // 3. Movement Execution
+            // speed is a per-frame amount tuned at 60fps; scaling by dt*60
+            // keeps its distance-per-second constant on any refresh rate
+            // (matching how the wander timer above already uses deltaTime).
+            const step = deltaTime * 60;
             _v2.subVectors(voidEntity.targetPos, voidEntity.position).normalize();
-            voidEntity.position.addScaledVector(_v2, currentSpeed);
+            voidEntity.position.addScaledVector(_v2, currentSpeed * step);
 
             // Keep it locked to the sphere surface
             voidEntity.position.normalize().multiplyScalar(RADIUS);
@@ -3015,10 +3117,15 @@ function spawnFood(index) {
                     if (f.particles.material) f.particles.material.dispose();
                 }
             });
-            // Clean up and respawn the Void
+            // Clean up and respawn the Void. Retry until it lands at least
+            // 5.0 units from Kevin's start (same clearance obstacles get),
+            // so it can never spawn on top of the player.
             if (voidEntity.mesh) scene.remove(voidEntity.mesh);
             voidEntity.mesh = createVoid();
-            voidEntity.position.copy(randomPointOnSphere(RADIUS));
+            let voidAttempts = 0;
+            do {
+                randomPointOnSphere(RADIUS, voidEntity.position);
+            } while (voidEntity.position.distanceTo(snakePositions[0]) < 5.0 && ++voidAttempts < 50);
             voidEntity.targetPos.copy(randomPointOnSphere(RADIUS));			
             if (chunked) await report(82);
             foods = [];
@@ -3150,6 +3257,7 @@ document.addEventListener('visibilitychange', () => {
             moveDir.copy(_mvStepDir.copy(newPos).sub(currentPos).normalize());
 
             let collision = false;
+            let collisionCause = 'obstacle'; // 'tail' | 'obstacle' | 'void'
             let eatenIndex = -1;
 
             spatialHash.clear();
@@ -3164,20 +3272,21 @@ document.addEventListener('visibilitychange', () => {
             const nearby = spatialHash.getNearby(newPos);
             for (const obj of nearby) {
                 if (obj.isSegment) {
-                    if (newPos.distanceTo(obj.position) < 0.4) { collision = true; break; }
+                    if (newPos.distanceTo(obj.position) < 0.4) { collision = true; collisionCause = 'tail'; break; }
                 } else if (obj.isFood) {
                     if (newPos.distanceTo(obj.position) < 0.6) { eatenIndex = obj.index; break; }
                 } else if (obj.userData && obj.userData.hitRadius) {
-                    if (newPos.distanceTo(obj.position) < obj.userData.hitRadius * 0.85) { collision = true; break; }
+                    if (newPos.distanceTo(obj.position) < obj.userData.hitRadius * 0.85) { collision = true; collisionCause = 'obstacle'; break; }
                 }
             }
 
             // Check collision with The Void
             if (newPos.distanceTo(voidEntity.position) < voidEntity.hitRadius) {
                 collision = true;
+                collisionCause = 'void';
             }
 
-            if (collision) { endGame(); return; }
+            if (collision) { endGame(collisionCause); return; }
 
             if (eatenIndex !== -1) {
                 score += 1; 
@@ -3228,13 +3337,68 @@ document.addEventListener('visibilitychange', () => {
             }
         }
 
-        function endGame() {
+        // ---- procedural game-over quotes ----
+        // Public-domain lines only, keyed by what ended Kevin:
+        //   void     — despair, self-recrimination, being swallowed
+        //   obstacle — confusion, madness (the Moai)
+        //   tail     — getting stuck in the past
+        //   boost    — haste, rushing
+        // Sources: Lovecraft (pre-1930), Carroll (1865/1871), Marcus
+        // Aurelius in the George Long translation (1862). Add your own
+        // lines to any array anytime — format is { q: "...", a: "..." }.
+        const DEATH_QUOTES = {
+            void: [
+                { q: "The most merciful thing in the world, I think, is the inability of the human mind to correlate all its contents.", a: "H.P. Lovecraft, The Call of Cthulhu" },
+                { q: "We live on a placid island of ignorance in the midst of black seas of infinity, and it was not meant that we should voyage far.", a: "H.P. Lovecraft, The Call of Cthulhu" },
+                { q: "The oldest and strongest emotion of mankind is fear, and the oldest and strongest kind of fear is fear of the unknown.", a: "H.P. Lovecraft, Supernatural Horror in Literature" }
+            ],
+            obstacle: [
+                { q: "We're all mad here. I'm mad. You're mad.", a: "Lewis Carroll, Alice's Adventures in Wonderland" },
+                { q: "Why, sometimes I've believed as many as six impossible things before breakfast.", a: "Lewis Carroll, Through the Looking-Glass" },
+                { q: "When I use a word, it means just what I choose it to mean — neither more nor less.", a: "Lewis Carroll, Through the Looking-Glass" },
+                { q: "Reeling and Writhing, of course, to begin with... then the different branches of Arithmetic — Ambition, Distraction, Uglification, and Derision.", a: "Lewis Carroll, Alice's Adventures in Wonderland" }
+            ],
+            tail: [
+                { q: "In the next place remember that neither the future nor the past pains thee, but only the present.", a: "Marcus Aurelius, Meditations" },
+                { q: "That's the effect of living backwards.", a: "Lewis Carroll, Through the Looking-Glass" }
+            ],
+            boost: [
+                { q: "Now, here, you see, it takes all the running you can do, to keep in the same place. If you want to get somewhere else, you must run at least twice as fast as that!", a: "Lewis Carroll, Through the Looking-Glass" },
+                { q: "We must make haste then, not only because we are daily nearer to death, but also because the conception of things and the understanding of them cease first.", a: "Marcus Aurelius, Meditations" }
+            ]
+        };
+        // While boosting, this is the chance the death quote comes from the
+        // haste pool instead of the cause-specific one (most deaths happen
+        // mid-boost, so this keeps rushing quotes prominent without
+        // crowding out the crash's own commentary).
+        const BOOST_QUOTE_CHANCE = 0.5;
+        let lastDeathQuote = '';
+        function showDeathQuote(cause) {
+            const boosting = currentMoveInterval === BOOST_MOVE_INTERVAL;
+            const poolName = (boosting && Math.random() < BOOST_QUOTE_CHANCE) ? 'boost' : cause;
+            const pool = DEATH_QUOTES[poolName] || DEATH_QUOTES.obstacle;
+            // Never repeat the same line twice in a row, even across pools
+            let item = pool[Math.floor(Math.random() * pool.length)];
+            for (let guard = 0; guard < 12 && pool.length > 1 && item.q === lastDeathQuote; guard++) {
+                item = pool[Math.floor(Math.random() * pool.length)];
+            }
+            lastDeathQuote = item.q;
+            const el = document.getElementById('death-quote');
+            el.textContent = '\u201C' + item.q + '\u201D';
+            const src = document.createElement('span');
+            src.className = 'dq-source';
+            src.textContent = '\u2014 ' + item.a;
+            el.appendChild(src);
+        }
+
+        function endGame(cause) {
             isGameOver = true; 
             sfx.gameOver();
 			document.getElementById('game-over').style.display = 'block';
 			document.getElementById('guide-left').style.display = 'none';
             document.getElementById('guide-right').style.display = 'none';
             document.getElementById('final-score').innerText = `Knowledge Gained: ${score}`;
+            showDeathQuote(cause || 'obstacle');
         }
 
 function animate(currentTime) {
@@ -3349,6 +3513,21 @@ function animate(currentTime) {
                 updateTrail(currentTime * 0.001);
                 updateDust(currentTime * 0.001);
 
+                if (CAMLOCK && !camLockSnap) {
+                    // TEMP DEBUG: fly normally for 3s, THEN snapshot + freeze.
+                    // (Round-4 bug: freezing from frame 1 locked the camera at
+                    // the origin — the HUD's camR=0.0 caught it.)
+                    if (!camLockStart) camLockStart = performance.now();
+                    if (performance.now() - camLockStart > 3000) {
+                        camLockSnap = { pos: camera.position.clone(), up: currentCameraUp.clone(), target: visualHeadPos.clone() };
+                    }
+                }
+                if (CAMLOCK && camLockSnap) {
+                    camera.position.copy(camLockSnap.pos);
+                    currentCameraUp.copy(camLockSnap.up);
+                    camera.up.copy(camLockSnap.up);
+                    camera.lookAt(camLockSnap.target);
+                } else {
                 const headLerpAlpha = 1 - Math.exp(-1.5 * deltaTime);
                 visualHeadPos.lerp(snakeHead.position, headLerpAlpha);
 
@@ -3372,6 +3551,7 @@ function animate(currentTime) {
                 currentCameraUp.lerp(cameraTargetUp, upLerpAlpha);
                 camera.up.copy(currentCameraUp);
                 camera.lookAt(visualHeadPos);
+                }
 
                 // (mainLight removed — no overhead light)
 
@@ -3444,6 +3624,17 @@ function animate(currentTime) {
             }
         }
     }
+    // TEMP DEBUG HUD: shows the vortex shader clock, camera altitude and
+    // Kevin's latitude, so screenshots carry the data we need.
+    if (DBG && dbgEl) {
+        const vt = vortexSystem.meshTunnel ? vortexSystem.meshTunnel.material.uniforms.uTime.value : 0;
+        const lat = snakeHead ? Math.asin(THREE.MathUtils.clamp(snakeHead.position.y / RADIUS, -1, 1)) * 180 / Math.PI : 0;
+        dbgEl.textContent =
+            'vt=' + vt.toFixed(1) + 's  page=' + (performance.now() * 0.001).toFixed(1) + 's\n' +
+            'camY=' + camera.position.y.toFixed(2) + '  camR=' + camera.position.length().toFixed(1) + '\n' +
+            'lat=' + lat.toFixed(1) + 'deg  ' + (isGameOver ? 'OVER' : isPaused ? 'PAUSED' : 'PLAY');
+    }
+
     composer.render();
 
     // Diagnostics: log renderer.info once every 120 frames (~2s at 60fps).
@@ -3509,6 +3700,9 @@ function animate(currentTime) {
             requestAnimationFrame(animate);
         };
 		
+// TEMP DEBUG (remove): console handles for shader testing
+window.__dbg = { vortexSystem, scene, camera, renderer, composer };
+
 window.restartGame = function() {
     sfx.unlock();
     document.getElementById('guide-left').style.display = 'block';
