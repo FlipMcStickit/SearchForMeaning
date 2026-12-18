@@ -327,18 +327,39 @@
         const _frustum = new THREE.Frustum();
         const _projScreenMatrix = new THREE.Matrix4();
         const _cullSphere = new THREE.Sphere();
+        // A warped grid-fabric gravity well: a polar sheet (concentric rings +
+        // spokes) the warp pulls into a funnel. The well is FIXED IN WORLD
+        // SPACE: the fabric's plane is level with the planet's equator (the XZ
+        // plane through the center) and the funnel dips down beneath the south
+        // pole — stars above the north pole, the well below. The planet's
+        // depth-write hides the fabric that dips behind it, so the grid emerges
+        // from behind the planet's southern limb and curves away into the well.
+        // Tuning: warpDepth = how deep the throat falls; warpScale = how wide
+        // the funnel is (dip is half-depth at r = warpScale). The funnel must
+        // WRAP the planet, not pierce it: the sheet's dip stays below the
+        // sphere's surface at every radius (dip ≥ 13 units out to the equator
+        // vs. the planet's 10-unit radius), so the whole world sits inside the
+        // bowl. warpScale was 4 before, which made the sheet shallow (~5 units
+        // of dip at r=8) and it sliced straight through the planet.
         let vortexSystem = {
-            meshSpokes: null,
-            meshRings: null,
-            spokeSegments: [],
-            ringSegments: [],
-            numRings: 50,        
-            numSpokes: 30,        
-            shellRadius: 75,      
-            twist: 4.0,           
-            waviness: 10.0,        
-            speed: 0.2
-            
+            tunnelGroup: null,
+            meshTunnel: null,
+            planeSize: 150,
+            // 200x200 = 40k verts instead of 90k. The warp is a smooth r^-2
+            // curve, so the coarser mesh is visually identical while cutting
+            // vertex-shader noise work by more than half — a real win on
+            // weak GPUs where the vortex covers much of the screen.
+            planeSegments: 200,
+            // Deep + NARROW: the funnel's mouth is only ~7x wider than the
+            // planet's radius, with steep walls dropping away right at the
+            // planet's edges — the world reads as caught in the well instead
+            // of perched on a vast flat sheet. The dip is ≥18 units below the
+            // surface at the equator, so the sheet can never pierce the planet.
+            warpDepth: 55,
+            warpScale: 7,
+            ringSpacing: 1.2,
+            spokes: 40,
+            opacity: 0.75
         };
         let foodExplosionSystem = {
             mesh: null,
@@ -441,9 +462,38 @@ let deltaTime = 0;
         }
 
         const scene = new THREE.Scene();
+        // Subtle exponential fog: only affects built-in materials (planet, moai
+        // stone, food). The game's glow effects (wake, vortex, void, plasma head,
+        // dust) are all ShaderMaterials, which ignore scene.fog, so they stay
+        // bright and unmuddled. Tune FOG_DENSITY to taste.
+        scene.fog = new THREE.FogExp2(0x050514, 0.06);
         const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-		const renderer = new THREE.WebGLRenderer({ antialias: true });
-        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+		// antialias is OFF on purpose: the scene is drawn into the EffectComposer's
+		// render target (which has no MSAA), so the renderer's MSAA flag never
+		// touches the scene — it was pure overhead. The bloom + additive glows
+		// hide edge aliasing anyway.
+		const renderer = new THREE.WebGLRenderer({ antialias: false });
+
+        // Adaptive quality: a ladder of pixel ratios the game steps DOWN when
+        // the frame time stays high (weak GPUs) and back UP when it's fast and
+        // sustained. Resolution is the cheapest lever — bloom and effects stay
+        // on at every tier, so the look barely changes, only sharpness.
+        const QUALITY_TIERS = [1.5, 1.25, 1.0, 0.85, 0.7];
+        let qualityTier = 0;
+        let qualityEma = 16;   // EMA of frame time in ms
+        let qualityGoodStreak = 0;
+        function currentPixelRatio() {
+            // Never render above the screen's native density — upscaling is
+            // pure waste on 1x displays (the common bare-bones-PC case).
+            return Math.min(QUALITY_TIERS[qualityTier], window.devicePixelRatio || 1);
+        }
+        function applyQuality() {
+            const pr = currentPixelRatio();
+            renderer.setPixelRatio(pr);
+            composer.setPixelRatio(pr);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+        renderer.setPixelRatio(currentPixelRatio());
         renderer.setSize(window.innerWidth, window.innerHeight);
         // No light casts shadows (the overhead light was removed) — the shadow map is dead weight
         renderer.shadowMap.enabled = false;
@@ -545,156 +595,408 @@ let deltaTime = 0;
         scene.add(planet);
 
         function setupVortex() {
-            const { numRings, numSpokes, shellRadius, twist, waviness, speed } = vortexSystem;
+            const { planeSize, planeSegments, warpDepth, warpScale, ringSpacing, spokes, opacity } = vortexSystem;
 
-            const hsvToRgbShader = `
-                vec3 hsv2rgb(vec3 c) {
-                    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
-                    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
-                    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+            // A warped polar-grid gravity well — a grid sheet centered on the
+            // planet, level with its equator, dipped into a funnel by the warp.
+            // Fixed in world space: never re-aimed at the camera.
+            const geo = new THREE.PlaneGeometry(planeSize, planeSize, planeSegments, planeSegments);
+
+            // Shared noise helpers — value noise + fbm. Used by both shaders
+            // to drive the fabric's turbulence.
+            const NOISE_GLSL = `
+                float hash21(vec2 p){
+                    return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+                }
+                float vnoise(vec2 p){
+                    vec2 i = floor(p), f = fract(p);
+                    vec2 u = f * f * (3.0 - 2.0 * f);
+                    return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+                               mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x), u.y);
+                }
+                float fbm(vec2 p){
+                    float v = 0.0, a = 0.5;
+                    for(int i = 0; i < 3; i++){
+                        v += a * vnoise(p);
+                        p = p * 2.03 + vec2(17.3, 9.1);
+                        a *= 0.5;
+                    }
+                    return v;
+                }
+                float fbm2(vec2 p){
+                    float v = 0.0, a = 0.5;
+                    for(int i = 0; i < 2; i++){
+                        v += a * vnoise(p);
+                        p = p * 2.03 + vec2(17.3, 9.1);
+                        a *= 0.5;
+                    }
+                    return v;
+                }
+                // Psychedelic cosine palette — cycles magenta, blue, cyan,
+                // green and gold, the color range of the reference nebula
+                vec3 pal(float t){
+                    return 0.55 + 0.45 * cos(6.28318 * (t + vec3(0.00, 0.30, 0.55)));
                 }
             `;
 
-            const spokeMaterial = new THREE.ShaderMaterial({
+            const material = new THREE.ShaderMaterial({
                 uniforms: {
                     uTime: { value: 0 },
-                    uTwist: { value: twist },
-                    uWaviness: { value: waviness },
-                    uShellRadius: { value: shellRadius },
-                    uSpeed: { value: speed }
+                    uWarpDepth: { value: warpDepth },
+                    uWarpScale: { value: warpScale },
+                    uRingSpacing: { value: ringSpacing },
+                    uSpokes: { value: spokes },
+                    uOpacity: { value: opacity }
                 },
-                vertexShader: `
-                    attribute float aOffset;
-                    attribute float aT;
-                    varying vec3 vColor;
+                vertexShader: NOISE_GLSL + `
+                    varying vec2 vLocal;
+                    varying float vR;
                     uniform float uTime;
-                    uniform float uTwist;
-                    uniform float uWaviness;
-                    uniform float uShellRadius;
-                    uniform float uSpeed;
-                    ${hsvToRgbShader}
+                    uniform float uWarpDepth;
+                    uniform float uWarpScale;
                     void main() {
-                        float tGlobal = uTime * uSpeed;
-                        float theta = aOffset + (aT * uTwist) + tGlobal;
-                        float phi = aT;
+                        vec3 pos = position;
+                        float r = length(pos.xy);
+                        vR = r;
 
-                        float undulation = sin(phi * 5.0 + tGlobal * 2.5) * 0.75;
-                        float deformation = cos(theta * 2.0 + tGlobal) * 0.5;
-                        float r = uShellRadius + (undulation + deformation) * uWaviness;
+                        // Differential swirl — the fabric rotates faster toward
+                        // the throat, winding the spokes into spiral arms like
+                        // the reference galaxy instead of turning as one disk
+                        float swirl = uTime * (0.12 + 0.9 / (1.0 + r * 0.28));
+                        float cs = cos(swirl), sn = sin(swirl);
+                        vec2 rotated = mat2(cs, -sn, sn, cs) * pos.xy;
+                        pos.xy = rotated;
+                        vLocal = rotated;
 
-                        vec3 pos = vec3(r * sin(phi) * cos(theta), r * sin(phi) * sin(theta), r * cos(phi));
+                        // Breathing dip — the well undulates gently
+                        float breathe = 1.0 + 0.10 * sin(uTime * 0.9);
+                        float warp = -uWarpDepth * breathe / (1.0 + pow(r / uWarpScale, 2.0));
+
+                        // Active turbulence — a noise field flows through the
+                        // fabric (drifting inward + swirling with the rotation)
+                        // and ripples the sheet up and down. Kept modest at the
+                        // throat (where the deep warp hides it anyway) and at
+                        // the equator (where it must never lift the sheet into
+                        // the planet).
+                        float ang = atan(pos.y, pos.x);
+                        vec2 np = vec2(r * 0.30 - uTime * 0.6, ang * 2.5 + uTime * 0.35);
+                        // 2-octave fbm for the ripple — the displacement is a
+                        // gentle swell, the third octave was invisible detail
+                        float ripple = (fbm2(np) - 0.5) * 2.0;
+                        float amp = 1.6 * (0.35 + 0.65 * (1.0 - smoothstep(8.0, 55.0, r)));
+                        // Quiet window: calm + dim the turbulence in the band
+                        // of sheet that sweeps between the camera and Kevin as
+                        // he crosses the equator, so it never obscures the view
+                        pos.z = warp + ripple * amp * smoothstep(2.0, 8.0, r);
+
                         gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
-
-                        float hue = mod(theta * 0.05 + tGlobal * 0.1, 1.0);
-                        vColor = hsv2rgb(vec3(hue, 0.7, 0.5));
                     }
                 `,
-                fragmentShader: `
-                    varying vec3 vColor;
+                fragmentShader: NOISE_GLSL + `
+                    varying vec2 vLocal;
+                    varying float vR;
+                    uniform float uTime;
+                    uniform float uRingSpacing;
+                    uniform float uSpokes;
+                    uniform float uOpacity;
                     void main() {
-                        gl_FragColor = vec4(vColor, 0.1);
+                        float theta = atan(vLocal.y, vLocal.x);
+
+                        // Domain warp — a slow noise field bends the sampling
+                        // coordinates so every ring and spoke writhes instead
+                        // of sitting on a rigid polar lattice
+                        // 2-octave fbm for the domain warp too — warping is a
+                        // slow, low-frequency bend; the saved octave is pure
+                        // fragment-shader cost on weak GPUs
+                        vec2 wc = vLocal * 0.06;
+                        float w1 = fbm2(wc + vec2(uTime * 0.10, 0.0));
+                        float w2 = fbm2(wc + vec2(5.2, 1.3) - vec2(0.0, uTime * 0.08));
+                        float turb = (w1 + w2) - 1.0; // -1..1
+                        float turbAmt = 0.3 + 0.7 * (1.0 - smoothstep(8.0, 50.0, vR));
+
+                        // Rings drift slowly INTO the throat — the fabric is
+                        // visibly falling into the well — and are bent by the
+                        // turbulence field
+                        float vRw = vR + turb * 1.5 * turbAmt;
+                        float ringPhase = (vRw + uTime * 0.4) / uRingSpacing;
+                        float ring = 1.0 - min(abs(fract(ringPhase) - 0.5) / (fwidth(ringPhase) * 1.4), 1.0);
+
+                        // Spokes, also bent by the turbulence
+                        float thetaW = theta + turb * 0.5 * turbAmt;
+                        float spokePhase = (thetaW / 6.28318530718) * uSpokes;
+                        float spoke = 1.0 - min(abs(fract(spokePhase) - 0.5) / (fwidth(spokePhase) * 1.4), 1.0);
+                        spoke *= smoothstep(3.0, 6.0, vR);
+                        spoke *= 1.0 - smoothstep(36.0, 60.0, vR);
+
+                        float line = ring + 0.45 * spoke;
+
+                        // Color: spiral hue arms wind into the throat (radius
+                        // + angle term) and the turbulence shifts them around,
+                        // so the sheet cycles the full psychedelic palette
+                        float arm = vR * 0.05 + theta * 0.1591549 + uTime * 0.05;
+                        float hue = arm + turb * 0.22;
+                        vec3 lineColor = pal(hue);
+
+                        // Hot gold-white core at the throat
+                        float glow = exp(-pow(vR / 10.0, 2.0));
+                        lineColor += vec3(1.0, 0.88, 0.65) * glow * 0.9;
+
+                        // Nebula mist — a very subtle colored haze behind the
+                        // lines. Kept low so the grid structure stays the
+                        // star; the mist only adds depth, never drowns it.
+                        float mist = fbm2(vec2(vR * 0.09 - uTime * 0.12, theta * 1.5 + turb));
+                        mist = pow(mist, 3.0);
+                        vec3 mistColor = pal(hue + 0.15);
+
+                        float edge = 1.0 - smoothstep(48.0, 70.0, vR);
+                        float shimmer = 0.85 + 0.15 * sin(uTime * 1.4 + vR * 0.05 + turb * 2.0);
+
+                        // Quiet rim: the sheet's flat outer region sits at eye
+                        // level when Kevin crosses the equator and would sweep
+                        // across the view, so fade the fabric's brightness
+                        // there. Full funkiness everywhere else — the rim is
+                        // far from the planet, so dimming it never touches the
+                        // gameplay area.
+                        float quiet = mix(0.30, 1.0, smoothstep(20.0, 38.0, vR));
+
+                        // Premultiplied output for additive blending — lines
+                        // at full strength, mist as a whisper behind them
+                        float lineA = line * uOpacity * (0.65 + 0.35 * glow) * edge * shimmer * quiet;
+                        float mistA = mist * 0.08 * edge * (0.5 + 0.5 * glow) * quiet;
+                        vec3 rgb = lineColor * lineA + mistColor * mistA;
+                        gl_FragColor = vec4(rgb, 1.0);
                     }
                 `,
                 transparent: true,
                 blending: THREE.AdditiveBlending,
-                vertexColors: false 
+                depthWrite: false,
+                side: THREE.DoubleSide
             });
 
-            const ringMaterial = new THREE.ShaderMaterial({
+            const mesh = new THREE.Mesh(geo, material);
+            mesh.frustumCulled = false;
+            // Fixed in world space: lie the sheet in the XZ plane, level with
+            // the planet's equator. This rotation maps local +Z to world +Y,
+            // so the warp (which runs along local -Z) dips the throat straight
+            // down beneath the south pole.
+            mesh.rotation.x = -Math.PI / 2;
+            mesh.position.set(0, 0, 0);
+
+            // Turbulent spark vortex — a field of colorful embers born at the
+            // rim of the well, spiraling down into the throat and dying there.
+            // Everything is computed procedurally in the vertex shader from a
+            // single time uniform, so the CPU cost is zero per frame.
+            const SPARK_COUNT = 1400;
+            const sparkGeo = new THREE.BufferGeometry();
+            const sPos = new Float32Array(SPARK_COUNT * 3); // unused, required attr
+            const sSeed = new Float32Array(SPARK_COUNT * 3);
+            const sMisc = new Float32Array(SPARK_COUNT * 2);
+            for (let i = 0; i < SPARK_COUNT; i++) {
+                sSeed[i * 3] = Math.random();          // life offset
+                sSeed[i * 3 + 1] = Math.random();      // start angle
+                sSeed[i * 3 + 2] = Math.random();      // fall speed
+                sMisc[i * 2] = 0.5 + Math.random() * 1.3; // size
+                sMisc[i * 2 + 1] = Math.random();      // birth radius fraction
+            }
+            sparkGeo.setAttribute('position', new THREE.BufferAttribute(sPos, 3));
+            sparkGeo.setAttribute('aSeed', new THREE.BufferAttribute(sSeed, 3));
+            sparkGeo.setAttribute('aMisc', new THREE.BufferAttribute(sMisc, 2));
+
+            const sparkMaterial = new THREE.ShaderMaterial({
                 uniforms: {
                     uTime: { value: 0 },
-                    uWaviness: { value: waviness },
-                    uShellRadius: { value: shellRadius },
-                    uSpeed: { value: speed }
+                    uScale: { value: 1 },
+                    uWarpDepth: { value: warpDepth },
+                    uWarpScale: { value: warpScale }
                 },
                 vertexShader: `
-                    attribute float aOffset;
-                    attribute float aT;
-                    varying vec3 vColor;
+                    attribute vec3 aSeed;
+                    attribute vec2 aMisc;
                     uniform float uTime;
-                    uniform float uWaviness;
-                    uniform float uShellRadius;
-                    uniform float uSpeed;
-                    ${hsvToRgbShader}
+                    uniform float uScale;
+                    uniform float uWarpDepth;
+                    uniform float uWarpScale;
+                    varying vec3 vColor;
+                    varying float vAlpha;
+                    vec3 pal(float t){
+                        return 0.55 + 0.45 * cos(6.28318 * (t + vec3(0.00, 0.30, 0.55)));
+                    }
                     void main() {
-                        float tGlobal = uTime * uSpeed;
-                        float theta = aT + tGlobal;
-                        float phi = aOffset;
+                        // life 0 -> 1: born at the rim, spirals into the
+                        // throat, dies in the core. fract() wraps it forever.
+                        float life = fract(aSeed.x + uTime * (0.02 + aSeed.z * 0.035));
+                        float rOuter = 24.0 + aMisc.y * 42.0;
+                        float r = mix(rOuter, 2.5, life);
 
-                        float undulation = sin(theta * 4.0 + tGlobal * 2.0) * 1.0;
-                        float deformation = cos(phi * 2.0 + tGlobal) * 0.5;
-                        float r = uShellRadius + (undulation + deformation) * uWaviness;
+                        // Same differential swirl as the fabric, plus extra
+                        // winding as the ember falls inward
+                        float swirl = uTime * (0.12 + 0.9 / (1.0 + r * 0.28)) + life * 7.0;
+                        float ang = aSeed.y * 6.28318530718 + swirl;
 
-                        vec3 pos = vec3(r * sin(phi) * cos(theta), r * sin(phi) * sin(theta), r * cos(phi));
-                        gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+                        // Ride the fabric's warped surface (same dip + breathe)
+                        float breathe = 1.0 + 0.10 * sin(uTime * 0.9);
+                        float warp = -uWarpDepth * breathe / (1.0 + pow(r / uWarpScale, 2.0));
+                        float jitter = sin(uTime * 2.0 + aSeed.y * 40.0) * 0.6;
 
-                        float hue = mod(phi * 0.1 + tGlobal * 0.1, 1.0);
-                        vColor = hsv2rgb(vec3(hue, 0.5, 0.4));
+                        vec3 pos = vec3(cos(ang) * r, sin(ang) * r, warp + jitter);
+                        // Quiet rim: fade sparks born out at the rim radius
+                        // (mirrors the fabric's quiet-rim dimming so the
+                        // eye-level band stays clear when Kevin crosses the
+                        // equator). Sparks falling inward stay bright.
+                        float quiet = mix(0.45, 1.0, smoothstep(20.0, 38.0, rOuter));
+                        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                        gl_Position = projectionMatrix * mvPosition;
+
+                        float size = aMisc.x * (1.0 - life * 0.5);
+                        gl_PointSize = min(size * uScale / -mvPosition.z, 20.0);
+
+                        // Fade in at birth, twinkle, fade out in the core
+                        float twinkle = 0.6 + 0.4 * sin(uTime * 3.0 + aSeed.y * 60.0);
+                        vAlpha = smoothstep(0.0, 0.08, life)
+                               * (1.0 - smoothstep(0.80, 1.0, life))
+                               * twinkle * quiet;
+                        vColor = pal(life * 0.6 + aMisc.y + r * 0.02) * 1.3;
                     }
                 `,
                 fragmentShader: `
                     varying vec3 vColor;
+                    varying float vAlpha;
                     void main() {
-                        gl_FragColor = vec4(vColor, 0.1);
+                        vec2 uv = gl_PointCoord - 0.5;
+                        float d = length(uv);
+                        float alpha = smoothstep(0.5, 0.0, d) * vAlpha;
+                        gl_FragColor = vec4(vColor * alpha, alpha);
                     }
                 `,
                 transparent: true,
                 blending: THREE.AdditiveBlending,
-                vertexColors: false
+                depthWrite: false
             });
 
-            const spokeVertexCount = numSpokes * numRings * 2;
-            const spokeGeo = new THREE.BufferGeometry();
-            const sOffsets = new Float32Array(spokeVertexCount);
-            const sTs = new Float32Array(spokeVertexCount);
+            const sparks = new THREE.Points(sparkGeo, sparkMaterial);
+            sparks.frustumCulled = false;
+            // Same orientation as the fabric sheet: local +Z maps to world +Y
+            sparks.rotation.x = -Math.PI / 2;
 
-            for (let s = 0; s < numSpokes; s++) {
-                const offset = (s / numSpokes) * Math.PI * 2;
-                for (let i = 0; i < numRings; i++) {
-                    const t0 = (i / numRings) * Math.PI;
-                    const t1 = ((i + 1) / numRings) * Math.PI;
-                    const idx = (s * numRings + i) * 2;
+            const group = new THREE.Group();
+            group.add(mesh);
+            group.add(sparks);
+            scene.add(group);
 
-                    sOffsets[idx] = offset; sOffsets[idx+1] = offset;
-                    sTs[idx] = t0;         sTs[idx+1] = t1;
-                }
-            }
-            spokeGeo.setAttribute('aOffset', new THREE.BufferAttribute(sOffsets, 1));
-            spokeGeo.setAttribute('aT', new THREE.BufferAttribute(sTs, 1));
-            spokeGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(spokeVertexCount * 3), 3));
-            vortexSystem.meshSpokes = new THREE.LineSegments(spokeGeo, spokeMaterial);
-            scene.add(vortexSystem.meshSpokes);
-
-            const ringVertexCount = numRings * numSpokes * 2;
-            const ringGeo = new THREE.BufferGeometry();
-            const rOffsets = new Float32Array(ringVertexCount);
-            const rTs = new Float32Array(ringVertexCount);
-
-            for (let r = 0; r < numRings; r++) {
-                const offset = (r / numRings) * Math.PI;
-                for (let i = 0; i < numSpokes; i++) {
-                    const t0 = (i / numSpokes) * Math.PI * 2;
-                    const t1 = ((i + 1) / numSpokes) * Math.PI * 2;
-                    const idx = (r * numSpokes + i) * 2;
-
-                    rOffsets[idx] = offset; rOffsets[idx+1] = offset;
-                    rTs[idx] = t0;          rTs[idx+1] = t1;
-                }
-            }
-            ringGeo.setAttribute('aOffset', new THREE.BufferAttribute(rOffsets, 1));
-            ringGeo.setAttribute('aT', new THREE.BufferAttribute(rTs, 1));
-            ringGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(ringVertexCount * 3), 3));
-            vortexSystem.meshRings = new THREE.LineSegments(ringGeo, ringMaterial);
-            scene.add(vortexSystem.meshRings);
+            vortexSystem.tunnelGroup = group;
+            vortexSystem.meshTunnel = mesh;
+            vortexSystem.sparkMaterial = sparkMaterial;
         }
-		
+
 		setupVortex();
 
-        function updateVortex(time) {
-            if (!vortexSystem.meshSpokes || !vortexSystem.meshRings) return;
+        // Deep-space starfield — a backdrop of tiny points on a large sphere
+        // shell, beyond the vortex. Additive, fog-exempt, slow-drifting, with
+        // a subtle per-star twinkle so it never sits static. One draw call.
+        const starSystem = (function () {
+            const STAR_COUNT = 2400;
+            const starGeo = new THREE.BufferGeometry();
+            const positions = new Float32Array(STAR_COUNT * 3);
+            const aSizes = new Float32Array(STAR_COUNT);
+            const aColors = new Float32Array(STAR_COUNT * 3);
+            const aPhases = new Float32Array(STAR_COUNT);
+            const aSpeeds = new Float32Array(STAR_COUNT);
 
-            vortexSystem.meshSpokes.material.uniforms.uTime.value = time * 0.001;
-            vortexSystem.meshRings.material.uniforms.uTime.value = time * 0.001;
+            // Palette: mostly white, with pale blue, gold, and a few pink/cyan
+            const palette = [
+                [0.92, 0.95, 1.0], [0.92, 0.95, 1.0], [0.92, 0.95, 1.0],
+                [0.62, 0.76, 1.0], [0.62, 0.76, 1.0],
+                [1.0, 0.84, 0.5],
+                [1.0, 0.5, 0.9],
+                [0.5, 1.0, 0.9]
+            ];
+
+            for (let i = 0; i < STAR_COUNT; i++) {
+                // Uniform direction on a sphere
+                const u = Math.random() * 2 - 1;
+                const phi = Math.random() * Math.PI * 2;
+                const rr = Math.sqrt(Math.max(0, 1 - u * u));
+                const radius = 230 + Math.random() * 60;
+                positions[i * 3] = rr * Math.cos(phi) * radius;
+                positions[i * 3 + 1] = u * radius;
+                positions[i * 3 + 2] = rr * Math.sin(phi) * radius;
+
+                // Mostly small stars, a few larger bright ones
+                const big = Math.random() < 0.08;
+                aSizes[i] = big ? 2.6 + Math.random() * 1.6 : 0.6 + Math.random() * 1.6;
+
+                const c = palette[Math.floor(Math.random() * palette.length)];
+                const brightness = 0.55 + Math.random() * 0.85;
+                aColors[i * 3] = c[0] * brightness;
+                aColors[i * 3 + 1] = c[1] * brightness;
+                aColors[i * 3 + 2] = c[2] * brightness;
+
+                aPhases[i] = Math.random() * Math.PI * 2;
+                aSpeeds[i] = 0.4 + Math.random() * 1.6;
+            }
+
+            starGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+            starGeo.setAttribute('aSize', new THREE.BufferAttribute(aSizes, 1));
+            starGeo.setAttribute('aColor', new THREE.BufferAttribute(aColors, 3));
+            starGeo.setAttribute('aPhase', new THREE.BufferAttribute(aPhases, 1));
+            starGeo.setAttribute('aSpeed', new THREE.BufferAttribute(aSpeeds, 1));
+
+            const starMaterial = new THREE.ShaderMaterial({
+                uniforms: {
+                    uTime: { value: 0 },
+                    uScale: { value: 1 }
+                },
+                vertexShader: `
+                    attribute float aSize;
+                    attribute vec3 aColor;
+                    attribute float aPhase;
+                    attribute float aSpeed;
+                    uniform float uTime;
+                    uniform float uScale;
+                    varying vec3 vColor;
+                    varying float vAlpha;
+                    void main() {
+                        vec4 mvPosition = modelViewMatrix * vec4(position, 1.0);
+                        gl_Position = projectionMatrix * mvPosition;
+                        gl_PointSize = min(aSize * uScale / -mvPosition.z, 48.0);
+                        vColor = aColor;
+                        vAlpha = 0.55 + 0.45 * sin(uTime * aSpeed + aPhase);
+                    }
+                `,
+                fragmentShader: `
+                    varying vec3 vColor;
+                    varying float vAlpha;
+                    void main() {
+                        vec2 uv = gl_PointCoord - 0.5;
+                        float d = length(uv);
+                        float alpha = smoothstep(0.5, 0.0, d) * vAlpha;
+                        gl_FragColor = vec4(vColor, alpha);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false
+            });
+
+            const stars = new THREE.Points(starGeo, starMaterial);
+            stars.frustumCulled = false;
+            scene.add(stars);
+
+            return { stars: stars, material: starMaterial };
+        })();
+
+        function updateVortex(time) {
+            if (!vortexSystem.tunnelGroup || !vortexSystem.meshTunnel) return;
+
+            // The well is fixed in world space (set up once in setupVortex) —
+            // only its breathing/swirl/turbulence time uniforms need updates.
+            const t = time * 0.001;
+            vortexSystem.meshTunnel.material.uniforms.uTime.value = t;
+            if (vortexSystem.sparkMaterial) {
+                vortexSystem.sparkMaterial.uniforms.uTime.value = t;
+                vortexSystem.sparkMaterial.uniforms.uScale.value =
+                    window.innerHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
+            }
         }
 
         // No overhead light — the only light sources are the snake (glowLight),
@@ -717,30 +1019,87 @@ particleTexture.colorSpace = THREE.SRGBColorSpace;
 function createFoodItem() {
     const group = new THREE.Group();
     scene.add(group);
-    const itemParticles = [];
     const particleCount = 40;
+
+    // GPU-computed particles: one Points draw call per food item instead of 40
+    // Sprites. Positions, scale and alpha are all computed in the shader from
+    // per-particle attributes + uTime/uScale, so the per-frame CPU cost is two
+    // uniform writes instead of 40 sprite updates. (Same pattern as the
+    // smoke/foam/memory systems.)
+    const positions = new Float32Array(particleCount * 3); // unused; shader computes pos
+    const aSpeed = new Float32Array(particleCount);
+    const aDrift = new Float32Array(particleCount);
+    const aLife = new Float32Array(particleCount);
+    const aIndex = new Float32Array(particleCount);
     for (let i = 0; i < particleCount; i++) {
-        const spriteMat = new THREE.SpriteMaterial({ 
-            map: particleTexture, 
-            transparent: true, 
-            blending: THREE.AdditiveBlending, 
-            depthWrite: false 
-        });
-        const sprite = new THREE.Sprite(spriteMat);
-        sprite.userData = { 
-            speed: 0.2 + Math.random() * 0.3, 
-            drift: (Math.random() - 0.5) * 0.1, 
-            life: Math.random() 
-        };
-        group.add(sprite);
-        itemParticles.push(sprite);
+        aSpeed[i] = 0.2 + Math.random() * 0.3;
+        aDrift[i] = (Math.random() - 0.5) * 0.1;
+        aLife[i] = Math.random();
+        aIndex[i] = i;
     }
+    const particleGeo = new THREE.BufferGeometry();
+    particleGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    particleGeo.setAttribute('aSpeed', new THREE.BufferAttribute(aSpeed, 1));
+    particleGeo.setAttribute('aDrift', new THREE.BufferAttribute(aDrift, 1));
+    particleGeo.setAttribute('aLife', new THREE.BufferAttribute(aLife, 1));
+    particleGeo.setAttribute('aIndex', new THREE.BufferAttribute(aIndex, 1));
+
+    const particleMat = new THREE.ShaderMaterial({
+        uniforms: {
+            uTime: { value: 0 },
+            uScale: { value: 1 },
+            uTexture: { value: particleTexture }
+        },
+        vertexShader: `
+            attribute float aSpeed;
+            attribute float aDrift;
+            attribute float aLife;
+            attribute float aIndex;
+            uniform float uTime;
+            uniform float uScale;
+            varying float vAlpha;
+            void main() {
+                float lifeProgress = fract(uTime * aSpeed + aLife);
+                float hMult = 1.0; float wMult = 1.0;
+                float mod3 = mod(aIndex, 3.0);
+                if (mod3 < 0.5) { hMult = 1.5; wMult = 0.4; }
+                else if (mod3 < 1.5) { hMult = 1.0; wMult = 0.9; }
+                else { hMult = 0.6; wMult = 1.5; }
+                float height = lifeProgress * 0.8 * hMult;
+                float width = (1.0 - lifeProgress) * 0.4 * wMult;
+                vec3 pos = vec3(
+                    aDrift * sin(uTime + aIndex) * width,
+                    height,
+                    aDrift * cos(uTime + aIndex) * width
+                );
+                vAlpha = (1.0 - lifeProgress) * 1.2;
+                vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                float worldSize = (1.0 - lifeProgress) * 0.8;
+                gl_PointSize = min(worldSize * uScale / -mvPosition.z, 1024.0);
+                gl_Position = projectionMatrix * mvPosition;
+            }
+        `,
+        fragmentShader: `
+            uniform sampler2D uTexture;
+            varying float vAlpha;
+            void main() {
+                vec4 tex = texture2D(uTexture, gl_PointCoord);
+                gl_FragColor = vec4(tex.rgb, tex.a * vAlpha);
+            }
+        `,
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false
+    });
+    const particleCloud = new THREE.Points(particleGeo, particleMat);
+    particleCloud.frustumCulled = false;
+    group.add(particleCloud);
 
     // Food light — a small magenta pool of light around each item
     const foodLight = new THREE.PointLight(0xff44ff, 2.0, 3.5);
     group.add(foodLight);
 
-    return { position: new THREE.Vector3(), mesh: group, particles: itemParticles };
+    return { position: new THREE.Vector3(), mesh: group, particles: particleCloud };
 }
 
 // Create our starting two foods
@@ -2386,7 +2745,16 @@ function spawnFood(index) {
                 if (chunked && i % 5 === 4) await report(52 + Math.round(((i + 1) / 14) * 20));
             }
             if (chunked) await report(72);
-            foods.forEach(f => scene.remove(f.mesh));
+            foods.forEach(f => {
+                scene.remove(f.mesh);
+                // Dispose the per-food particle geometry/material. The shared
+                // particleTexture is intentionally left alone (other foods and
+                // the next spawn still use it).
+                if (f.particles) {
+                    if (f.particles.geometry) f.particles.geometry.dispose();
+                    if (f.particles.material) f.particles.material.dispose();
+                }
+            });
             // Clean up and respawn the Void
             if (voidEntity.mesh) scene.remove(voidEntity.mesh);
             voidEntity.mesh = createVoid();
@@ -2395,28 +2763,7 @@ function spawnFood(index) {
             if (chunked) await report(82);
             foods = [];
             for(let i=0; i<2; i++) {
-                const canvasF = document.createElement('canvas');
-                canvasF.width = 64; canvasF.height = 64;
-                const ctxF = canvasF.getContext('2d');
-                const gradF = ctxF.createRadialGradient(32, 32, 0, 32, 32, 32);
-                gradF.addColorStop(0, 'rgba(255, 100, 255, 1)'); 
-                gradF.addColorStop(0.4, 'rgba(200, 0, 255, 0.6)'); 
-                gradF.addColorStop(1, 'rgba(0, 0, 0, 0)');
-                ctxF.fillStyle = gradF;
-                ctxF.fillRect(0, 0, 64, 64);
-                const pTex = new THREE.CanvasTexture(canvasF);
-                pTex.colorSpace = THREE.SRGBColorSpace;
-                const group = new THREE.Group();
-                scene.add(group);
-                const itemParticles = [];
-                for (let p = 0; p < 40; p++) {
-                    const spriteMat = new THREE.SpriteMaterial({ map: pTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false });
-                    const sprite = new THREE.Sprite(spriteMat);
-                    sprite.userData = { speed: 0.2 + Math.random() * 0.3, drift: (Math.random() - 0.5) * 0.1, life: Math.random() };
-                    group.add(sprite);
-                    itemParticles.push(sprite);
-                }
-                foods.push({ position: new THREE.Vector3(), mesh: group, particles: itemParticles });
+                foods.push(createFoodItem());
             }
             if (chunked) await report(92);
             for(let i=0; i<2; i++) spawnFood(i);
@@ -2514,23 +2861,33 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+        // Scratch vectors for the movement step — the step runs up to ~16x/s
+        // while boosting, and the old code allocated ~8 Vector3s per step.
+        // These are reused instead; only the position that actually gets
+        // stored in snakePositions is cloned.
+        const _mvNormal = new THREE.Vector3();
+        const _mvCurrent = new THREE.Vector3();
+        const _mvTangent = new THREE.Vector3();
+        const _mvNew = new THREE.Vector3();
+        const _mvStepDir = new THREE.Vector3();
+
         function performMovementStep() {
             if (inputQueue.length > 0) {
                 const turn = inputQueue.shift();
-                const surfaceNormal = snakePositions[0].clone().normalize(); 
+                const surfaceNormal = _mvNormal.copy(snakePositions[0]).normalize(); 
 
                 if (turn === 'LEFT') {
-                    moveDir.copy(new THREE.Vector3().crossVectors(surfaceNormal, moveDir).normalize());
+                    moveDir.copy(_mvStepDir.crossVectors(surfaceNormal, moveDir).normalize());
                 } else if (turn === 'RIGHT') {
-                    moveDir.copy(new THREE.Vector3().crossVectors(moveDir, surfaceNormal).normalize());
+                    moveDir.copy(_mvStepDir.crossVectors(moveDir, surfaceNormal).normalize());
                 }
                 moveDir.projectOnPlane(surfaceNormal).normalize();
             }
 
-            const currentPos = snakePositions[0].clone();
-            const tangentDir = moveDir.clone().normalize();
-            const newPos = currentPos.clone().add(tangentDir.multiplyScalar(STEP_DISTANCE)).normalize().multiplyScalar(RADIUS);
-            moveDir.copy(newPos.clone().sub(currentPos).normalize());
+            const currentPos = _mvCurrent.copy(snakePositions[0]);
+            const tangentDir = _mvTangent.copy(moveDir).normalize();
+            const newPos = _mvNew.copy(currentPos).addScaledVector(tangentDir, STEP_DISTANCE).normalize().multiplyScalar(RADIUS);
+            moveDir.copy(_mvStepDir.copy(newPos).sub(currentPos).normalize());
 
             let collision = false;
             let eatenIndex = -1;
@@ -2592,6 +2949,30 @@ function animate(currentTime) {
     if (deltaTime > 0.1) deltaTime = 0.016;
     prevFrameTime = currentTime;
 
+    // Adaptive quality watchdog: while actively playing, watch an EMA of the
+    // frame time. Persistently slow frames step the pixel ratio DOWN one
+    // tier; a long sustained streak of fast frames steps it back UP (with a
+    // 4-window hysteresis so it can't oscillate). Checked every 60 frames
+    // (~1s), so decisions are cheap and never reactive to single-frame hitches.
+    if (gameStarted && !isPaused && !isGameOver && deltaTime > 0) {
+        qualityEma = qualityEma * 0.95 + deltaTime * 1000 * 0.05;
+        if (frameCounter % 60 === 0) {
+            if (qualityEma > 24 && qualityTier < QUALITY_TIERS.length - 1) {
+                qualityTier++;
+                qualityGoodStreak = 0;
+                applyQuality();
+            } else if (qualityEma < 13 && qualityTier > 0) {
+                if (++qualityGoodStreak >= 4) {
+                    qualityTier--;
+                    qualityGoodStreak = 0;
+                    applyQuality();
+                }
+            } else {
+                qualityGoodStreak = 0;
+            }
+        }
+    }
+
     atmosphere.material.uniforms.uTime.value = currentTime * 0.001;
     requestAnimationFrame(animate);
 
@@ -2602,6 +2983,11 @@ function animate(currentTime) {
             updateWake(currentTime, deltaTime);
             updateVortex(currentTime);
 			updateVoid(currentTime);
+
+            // Starfield drifts slowly and twinkles; uScale tracks the viewport.
+            starSystem.material.uniforms.uTime.value = currentTime * 0.001;
+            starSystem.material.uniforms.uScale.value = window.innerHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
+            starSystem.stars.rotation.y += deltaTime * 0.006;
 
             if (currentTime - lastStepTime >= currentMoveInterval) { 
                 performMovementStep(); 
@@ -2697,34 +3083,19 @@ function animate(currentTime) {
         } 
     }
 
+    // Hoisted out of the per-food loop: one time value and one projection
+    // scale for the whole frame instead of one per food item.
+    const foodTime = performance.now() * 0.005;
+    const foodPointScale = window.innerHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5)));
     foods.forEach((f) => {
-        const time = performance.now() * 0.005;
         _v1.copy(f.position).normalize();
         f.mesh.quaternion.setFromUnitVectors(_v3.set(0, 1, 0), _v1);
 
-        const bobAmount = Math.sin(time * 2.0) * 0.2; 
+        const bobAmount = Math.sin(foodTime * 2.0) * 0.2; 
         f.mesh.position.copy(f.position).addScaledVector(_v1, bobAmount);
 
-        f.particles.forEach((p, i) => {
-            const lifeProgress = (time * p.userData.speed + p.userData.life) % 1;
-            let hMult = 1.0; let wMult = 1.0;
-            if (i % 3 === 0) { hMult = 1.5; wMult = 0.4; } 
-            else if (i % 3 === 1) { hMult = 1.0; wMult = 0.9; } 
-            else { hMult = 0.6; wMult = 1.5; }
-
-            const height = lifeProgress * 0.8 * hMult;
-            const width = (1.0 - lifeProgress) * 0.4 * wMult; 
-
-            p.position.set(
-                p.userData.drift * Math.sin(time + i) * width, 
-                height, 
-                p.userData.drift * Math.cos(time + i) * width
-            );
-
-            const scale = (1.0 - lifeProgress) * 0.8; 
-            p.scale.set(scale, scale, scale);
-            p.material.opacity = (1.0 - lifeProgress) * 1.2; 
-        });
+        f.particles.material.uniforms.uTime.value = foodTime;
+        f.particles.material.uniforms.uScale.value = foodPointScale;
     });
 
 
@@ -2795,9 +3166,12 @@ function animate(currentTime) {
                 // 1. Update the 3D World
                 camera.aspect = w / h;
                 camera.updateProjectionMatrix();
+                // Pixel ratio first, then sizes — composer.setSize bakes the
+                // pixel ratio into its render targets, so order matters.
+                renderer.setPixelRatio(currentPixelRatio());
+                composer.setPixelRatio(currentPixelRatio());
                 renderer.setSize(w, h);
                 composer.setSize(w, h); // composer.setSize re-applies bloom pass size consistently
-                renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
 
                 // 2. Force the body to stay glued to the new dimensions
                 document.body.style.width = w + 'px';
